@@ -73,6 +73,111 @@ impl Library {
     }
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct BackupInfo {
+    pub file: String,
+    /// Unix seconds.
+    pub created: u64,
+    pub sessions: usize,
+    pub tunnels: usize,
+}
+
+const KEEP_BACKUPS: usize = 30;
+/// A routine save makes at most one automatic backup per this many seconds…
+const BACKUP_EVERY: u64 = 30 * 60;
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn backup_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).join("backups")
+}
+
+/// Wrapper used for exported files, so they can be recognised when imported.
+#[derive(Serialize, Deserialize)]
+struct ExportFile {
+    format: String,
+    version: u32,
+    exported_at: u64,
+    #[serde(flatten)]
+    library: Library,
+}
+
+impl Library {
+    /// Saves, first keeping a copy of the previous file in `backups/` — always when sessions or
+    /// tunnels would be removed, otherwise at most every 30 minutes. Keeps the newest 30.
+    pub fn save_with_backup(&self, path: &Path) -> anyhow::Result<()> {
+        self.save_with_backup_opts(path, false)
+    }
+
+    /// `force` always keeps a copy of the current file first (used before imports and restores).
+    pub fn save_with_backup_opts(&self, path: &Path, force: bool) -> anyhow::Result<()> {
+        if let Ok(old_text) = std::fs::read_to_string(path) {
+            if let Ok(old) = serde_json::from_str::<Library>(&old_text) {
+                let shrinking = self.sessions.len() < old.sessions.len() || self.tunnels.len() < old.tunnels.len();
+                let latest = Self::list_backups(path).first().map(|b| b.created).unwrap_or(0);
+                let changed = serde_json::to_string(&old).ok() != serde_json::to_string(self).ok();
+                if changed && !old.sessions.is_empty() && (force || shrinking || now().saturating_sub(latest) >= BACKUP_EVERY) {
+                    let dir = backup_dir(path);
+                    std::fs::create_dir_all(&dir)?;
+                    let mut stamp = now();
+                    while dir.join(format!("sessions-{stamp}.json")).exists() {
+                        stamp += 1;
+                    }
+                    std::fs::write(dir.join(format!("sessions-{stamp}.json")), old_text)?;
+                    for extra in Self::list_backups(path).into_iter().skip(KEEP_BACKUPS) {
+                        let _ = std::fs::remove_file(dir.join(extra.file));
+                    }
+                }
+            }
+        }
+        self.save(path)
+    }
+
+    /// Automatic backups, newest first.
+    pub fn list_backups(path: &Path) -> Vec<BackupInfo> {
+        let mut out: Vec<BackupInfo> = std::fs::read_dir(backup_dir(path))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let file = e.file_name().to_string_lossy().into_owned();
+                let created = file.strip_prefix("sessions-")?.strip_suffix(".json")?.parse().ok()?;
+                let lib: Library = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+                Some(BackupInfo { file, created, sessions: lib.sessions.len(), tunnels: lib.tunnels.len() })
+            })
+            .collect();
+        out.sort_by(|a, b| b.created.cmp(&a.created));
+        out
+    }
+
+    pub fn load_backup(path: &Path, file: &str) -> anyhow::Result<Library> {
+        if file.contains(['/', '\\']) || !file.starts_with("sessions-") {
+            anyhow::bail!("invalid backup name");
+        }
+        Ok(serde_json::from_str(&std::fs::read_to_string(backup_dir(path).join(file))?)?)
+    }
+
+    /// Writes an export file (no passwords are ever stored, so it's safe to keep or share).
+    pub fn export(&self, target: &Path) -> anyhow::Result<()> {
+        let file = ExportFile { format: "hubterm-sessions".into(), version: 1, exported_at: now(), library: self.clone() };
+        write_atomic(target, &serde_json::to_vec_pretty(&file)?)
+    }
+
+    /// Reads a HubTerm export (or a raw sessions.json).
+    pub fn read_export(source: &Path) -> anyhow::Result<Library> {
+        let text = std::fs::read_to_string(source)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("not a HubTerm sessions file"))?;
+        let is_export = value.get("format").and_then(|f| f.as_str()) == Some("hubterm-sessions");
+        if !is_export && value.get("sessions").is_none() {
+            anyhow::bail!("not a HubTerm sessions file");
+        }
+        let lib: Library = serde_json::from_value(value)?;
+        Ok(lib)
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -128,5 +233,56 @@ impl KnownHosts {
                 let _ = write_atomic(&self.path, &bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lib(n: usize) -> Library {
+        Library {
+            folders: vec![],
+            sessions: (0..n).map(|i| SessionConfig { id: format!("s{i}"), name: format!("S{i}"), host: "h".into(), ..Default::default() }).collect(),
+            tunnels: vec![],
+        }
+    }
+
+    #[test]
+    fn backups_on_delete_and_rate_limited_otherwise() {
+        let dir = std::env::temp_dir().join(format!("hubterm-store-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("sessions.json");
+        lib(3).save_with_backup(&path).unwrap();
+        assert!(Library::list_backups(&path).is_empty(), "nothing to back up on first save");
+        lib(4).save_with_backup(&path).unwrap();
+        assert_eq!(Library::list_backups(&path).len(), 1, "first change backs up");
+        lib(5).save_with_backup(&path).unwrap();
+        assert_eq!(Library::list_backups(&path).len(), 1, "routine saves are rate-limited");
+        lib(6).save_with_backup_opts(&path, true).unwrap();
+        assert_eq!(Library::list_backups(&path).len(), 2, "forced backup before an import");
+        lib(5).save_with_backup(&path).unwrap();
+        lib(2).save_with_backup(&path).unwrap();
+        let b = Library::list_backups(&path);
+        assert_eq!(b.len(), 4, "removing sessions always backs up");
+        assert_eq!(b[0].sessions, 5, "newest backup is the state before the delete");
+        let restored = Library::load_backup(&path, &b[0].file).unwrap();
+        assert_eq!(restored.sessions.len(), 5);
+        assert!(Library::load_backup(&path, "../sessions.json").is_err());
+    }
+
+    #[test]
+    fn export_roundtrip_and_rejects_other_json() {
+        let dir = std::env::temp_dir().join(format!("hubterm-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("my.hubterm.json");
+        lib(3).export(&f).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("\"format\": \"hubterm-sessions\""));
+        assert_eq!(Library::read_export(&f).unwrap().sessions.len(), 3);
+        // plain sessions.json is accepted too
+        lib(2).save(&dir.join("sessions.json")).unwrap();
+        assert_eq!(Library::read_export(&dir.join("sessions.json")).unwrap().sessions.len(), 2);
+        std::fs::write(dir.join("other.json"), "{\"hello\": 1}").unwrap();
+        assert!(Library::read_export(&dir.join("other.json")).is_err());
     }
 }

@@ -2,6 +2,7 @@
 pub mod bitwarden;
 pub mod keys;
 pub mod manager;
+pub mod mobaxterm;
 pub mod sftp;
 pub mod shells;
 pub mod store;

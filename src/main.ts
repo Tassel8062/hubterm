@@ -12,6 +12,7 @@ import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
 import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
 import { KeysView } from "./keys";
+import { exportSessions, importFile, importMobaXterm, LibraryDeps, restoreBackup } from "./library-io";
 import { forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
 
 // ------------------------------------------------------------------ types
@@ -110,9 +111,9 @@ function uid(): string {
   return crypto.randomUUID();
 }
 
-async function saveLibrary() {
+async function saveLibrary(forceBackup = false) {
   try {
-    await invoke("library_save", { library });
+    await invoke("library_save", { library, forceBackup });
   } catch (e) {
     toast("Could not save sessions: " + errText(e), "error");
   }
@@ -641,7 +642,11 @@ function renderTree() {
   };
   build(root, "");
   if (!library.sessions.length && !library.folders.length) {
-    root.innerHTML = `<div class="tree-empty">No saved sessions yet.<br>Click “＋ Session” or use Quick connect.</div>`;
+    root.innerHTML = `<div class="tree-empty">No saved sessions yet.<br>Click “＋ Session”, use Quick connect, or <a href="#" id="tree-import">import from MobaXterm</a>.</div>`;
+    root.querySelector("#tree-import")?.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      void importMobaXterm(libraryDeps);
+    });
   }
 }
 
@@ -683,10 +688,31 @@ function sessionMenu(e: MouseEvent, s: SessionConfig) {
   ]);
 }
 
+const libraryDeps: LibraryDeps = {
+  get: () => library as unknown as import("./library-io").Lib,
+  set: async (lib, forceBackup) => {
+    library = lib as unknown as Library;
+    library.tunnels ??= [];
+    await saveLibrary(forceBackup);
+    tunnelsView?.render();
+  },
+};
+
+function libraryMenu(e: MouseEvent) {
+  contextMenu(e, [
+    { label: "Import from MobaXterm…", run: () => void importMobaXterm(libraryDeps) },
+    { label: "Import from a HubTerm file…", run: () => void importFile(libraryDeps) },
+    "-",
+    { label: "Export all sessions…", run: () => void exportSessions(libraryDeps) },
+    { label: "Restore a backup…", run: () => void restoreBackup(libraryDeps) },
+  ]);
+}
+
 function folderMenu(e: MouseEvent, path: string) {
   contextMenu(e, [
     { label: "New session here…", run: () => editSession(null, path) },
     { label: "New subfolder…", run: () => void newFolder(path) },
+    { label: "Export this folder…", run: () => void exportSessions(libraryDeps, path) },
     "-",
     {
       label: "Delete folder (sessions move to top level)",
@@ -995,6 +1021,7 @@ async function boot() {
   $("#btn-new").addEventListener("click", () => editSession(null));
   $("#btn-local").addEventListener("click", () => void openLocal(shellSelect.value || null));
   $("#btn-folder").addEventListener("click", () => void newFolder());
+  $("#btn-libmenu").addEventListener("click", (e) => libraryMenu(e));
   $("#btn-split").addEventListener("click", () => void splitActive());
   $("#btn-orient").addEventListener("click", () => {
     if (!activeTab || activeTab.editor) return;

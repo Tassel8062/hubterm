@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.4.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.5.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -15,6 +15,10 @@ Current version: **0.4.0** — terminals, SSH session manager, SFTP browser + ed
 - Passwords and passphrases are never written to disk; they are kept in memory until HubTerm closes
 - **Smarter prompts** (v0.4): key files are checked first and only passphrase-protected keys ask for one
 - **SSH agent login** (v0.4): Bitwarden desktop's SSH agent, 1Password, the Windows OpenSSH agent, or Pageant/MobAgent
+- **Import from MobaXterm** (v0.5): reads MobaXterm.ini or an exported .mxtsessions file — folders, host, port, user,
+  key file, startup command and SSH gateways (jump hosts); preview with duplicates skipped
+- **Export / import / backups** (v0.5): export all sessions or one folder to a JSON file (no passwords), import it back
+  (merge or replace); automatic backups before deletes and imports (newest 30), restore from the ⋯ menu
 - **Bitwarden passwords** (v0.4): link a session to a Bitwarden login item; unlocked once per run via the official
   `bw` CLI (`winget install Bitwarden.CLI`), session key kept only in memory
 - **SFTP sidebar** (v0.2): opens automatically after an SSH login, on the same connection (no second login)

@@ -1,6 +1,8 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use hubterm_core::bitwarden::{Bitwarden, BwItem, BwStatus};
 use hubterm_core::keys::{self, KeyInfo};
+use hubterm_core::mobaxterm::{self, MobaImport};
+use hubterm_core::store::BackupInfo;
 use hubterm_core::{KnownHosts, Library, Manager, RemoteEntry, ShellInfo, Sink, TransferEvent, TunnelStatus};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -57,8 +59,8 @@ fn library_get(state: State<AppState>) -> Library {
 }
 
 #[tauri::command]
-fn library_save(state: State<AppState>, library: Library) -> Result<(), String> {
-    library.save(&state.library_path).map_err(err)?;
+fn library_save(state: State<AppState>, library: Library, force_backup: Option<bool>) -> Result<(), String> {
+    library.save_with_backup_opts(&state.library_path, force_backup.unwrap_or(false)).map_err(err)?;
     *state.library.lock().unwrap() = library;
     Ok(())
 }
@@ -273,6 +275,43 @@ async fn bw_password(state: State<'_, AppState>, item_id: String) -> Result<Stri
     blocking(move || bw.password(&item_id).map_err(err)).await
 }
 
+// --------------------------------------------------- import / export / backup
+
+#[tauri::command]
+fn backups_list(state: State<AppState>) -> Vec<BackupInfo> {
+    Library::list_backups(&state.library_path)
+}
+
+#[tauri::command]
+fn backup_load(state: State<AppState>, file: String) -> Result<Library, String> {
+    Library::load_backup(&state.library_path, &file).map_err(err)
+}
+
+#[tauri::command]
+fn library_export(library: Library, path: String) -> Result<(), String> {
+    library.export(std::path::Path::new(&path)).map_err(err)
+}
+
+#[tauri::command]
+fn library_read_file(path: String) -> Result<Library, String> {
+    Library::read_export(std::path::Path::new(&path)).map_err(err)
+}
+
+#[tauri::command]
+fn moba_locations() -> Vec<String> {
+    mobaxterm::default_locations().into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+#[tauri::command]
+fn moba_parse(path: String, root: String) -> Result<MobaImport, String> {
+    let bytes = std::fs::read(&path).map_err(err)?;
+    let parsed = mobaxterm::parse(&mobaxterm::decode(&bytes), root.trim());
+    if parsed.sessions.is_empty() && parsed.skipped.is_empty() {
+        return Err("no MobaXterm sessions found in that file".into());
+    }
+    Ok(parsed)
+}
+
 #[tauri::command]
 fn forget_host(state: State<AppState>, host: String, port: u16) {
     state.manager.known_hosts().forget(&host, port);
@@ -324,7 +363,13 @@ pub fn run() {
             bw_unlock,
             bw_lock,
             bw_search,
-            bw_password
+            bw_password,
+            backups_list,
+            backup_load,
+            library_export,
+            library_read_file,
+            moba_locations,
+            moba_parse
         ])
         .run(tauri::generate_context!())
         .expect("error while running HubTerm");
