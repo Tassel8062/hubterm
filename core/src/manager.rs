@@ -686,7 +686,7 @@ where
 
 async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Result<()> {
     use russh::keys::agent::client::AgentClient;
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     let mut keys_seen = 0usize;
 
     // Explicit socket (tests, or a non-default agent).
