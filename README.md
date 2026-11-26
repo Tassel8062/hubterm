@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.3.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.3.1** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -39,6 +39,8 @@ npm run tauri build    # installers in target\release\bundle\
 ```
 
 ## Getting an .exe
+Every push to `main` publishes a GitHub Release with **x64** and **ARM64** (Surface / Snapdragon) builds.
+
 - **On your PC:** double-click `build.bat`. It produces `HubTerm.exe` (portable, runs directly) and an installer next to it.
 - **On GitHub:** push this folder to a GitHub repo. `.github/workflows/build-windows.yml` builds on a Windows runner
   and the exe appears under the run's *Artifacts* (or on the Release page when you push a `v*` tag).

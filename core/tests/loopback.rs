@@ -746,5 +746,35 @@ async fn generated_key_installs_and_logs_in() {
 
     // 5. Wrong passphrase gives a clear message.
     let id = m.open_ssh(lib, "k", HashMap::from([("k".into(), "wrong".into())]), 80, 24).unwrap();
-    assert!(sink.inner.wait_for(&id, "could not load key").await, "{}", sink.inner.text(&id));
+    assert!(sink.inner.wait_for(&id, "wrong passphrase").await, "{}", sink.inner.text(&id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn putty_ppk_keys_log_in() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    for (file, pass) in [("id_ed25519.ppk", ""), ("id_ed25519_enc.ppk", "123"), ("id_rsa_3072.ppk", ""), ("id_ecdsa_p256_enc.ppk", "123")] {
+        let path = fixtures.join(file);
+        // The key tool can open it and shows the public key…
+        let info = hubterm_core::keys::load(&path, Some(pass), None).unwrap_or_else(|e| panic!("{file}: {e}"));
+        // …which is already on the server, as in “Install on server” → “already in …”.
+        let remote = tmpdir("remote-ppk");
+        std::fs::create_dir_all(remote.join(".ssh")).unwrap();
+        std::fs::write(remote.join(".ssh/authorized_keys"), format!("{}\n", info.public_openssh)).unwrap();
+        let port = start_server_at(remote).await;
+        let sink = Arc::new(TransferSink::default());
+        let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-ppk").join("kh.json"))));
+        let mut cfg = ssh_cfg(port);
+        cfg.auth = AuthMethod::Key;
+        cfg.key_path = Some(path.to_string_lossy().into_owned());
+        let lib = Library { folders: vec![], sessions: vec![cfg], tunnels: vec![] };
+        // Log in directly with the .ppk file.
+        let id = m.open_ssh(lib.clone(), "s1", HashMap::from([("s1".into(), pass.into())]), 80, 24).unwrap();
+        sink.wait_ready(&id).await;
+        assert!(sink.inner.text(&id).contains("Auth: public key"), "{file}");
+        m.close(&id);
+        if !pass.is_empty() {
+            let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "wrong".into())]), 80, 24).unwrap();
+            assert!(sink.inner.wait_for(&id, "passphrase").await, "{file}: {}", sink.inner.text(&id));
+        }
+    }
 }

@@ -711,10 +711,19 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const user = inp(c.username);
   const auth = sel([["password", "Password (asked on connect)"], ["key", "Private key file"]], c.auth);
   const key = inp(c.key_path ?? "", "text", String.raw`C:\Users\you\.ssh\id_ed25519`);
+  const keyRow = el("div", "pair");
+  const browse = el("button", "", "Browse…");
+  browse.type = "button";
+  browse.addEventListener("click", async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ title: "Choose private key (OpenSSH, PEM or PuTTY .ppk)", defaultPath: key.value || undefined });
+    if (typeof picked === "string") key.value = picked;
+  });
+  keyRow.append(key, browse);
   const jump = sel([["", "None"], ...library.sessions.filter((s) => s.kind === "ssh" && s.id !== c.id).map((s) => [s.id, s.name] as [string, string])], c.jump_host_id ?? "");
   const startup = inp(c.startup_command ?? "", "text", "run after login (optional)");
   const shellSel = sel(shells.map((s) => [s.id, s.name] as [string, string]), c.local_shell ?? shells[0]?.id ?? "");
-  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", key), field("Jump host", jump), field("Startup cmd", startup)];
+  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), field("Jump host", jump), field("Startup cmd", startup)];
   const localRows = [field("Shell", shellSel)];
   body.append(field("Type", kind), field("Name", name), field("Folder", folderIn), ...sshRows, ...localRows);
   const sync = () => {

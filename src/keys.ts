@@ -31,6 +31,7 @@ const KINDS: [string, string][] = [
 export class KeysView {
   private key: KeyInfo | null = null;
   private savedPath: string | null = null;
+  private loadedFrom: string | null = null;
   private result = el("div", "key-result");
   private defaults: [string, string] = ["", "me@pc"];
   private kind = sel(KINDS, "ed25519");
@@ -71,6 +72,7 @@ export class KeysView {
     try {
       this.key = await invoke<KeyInfo>("key_generate", { kind: this.kind.value, comment: this.comment.value.trim(), passphrase: this.pass1.value || null });
       this.savedPath = null;
+      this.loadedFrom = null;
       this.renderResult();
     } catch (e) {
       toast(errText(e), "error");
@@ -100,11 +102,14 @@ export class KeysView {
         return toast(errText(e2), "error");
       }
     }
-    this.savedPath = path.toLowerCase().endsWith(".ppk") ? null : path;
-    this.renderResult(path);
+    // The file itself can be used to log in (OpenSSH, PEM and PuTTY/MobaXterm .ppk all work).
+    this.savedPath = path;
+    this.loadedFrom = path;
+    this.renderResult();
   }
 
-  private renderResult(loadedFrom?: string) {
+  private renderResult() {
+    const loadedFrom = this.loadedFrom;
     const r = this.result;
     r.innerHTML = "";
     const k = this.key;
@@ -138,13 +143,26 @@ export class KeysView {
     });
     const saveBtn = el("button", this.savedPath ? "" : "primary", this.savedPath ? "Save again…" : "Save key files…");
     saveBtn.addEventListener("click", () => void this.save());
-    step(1, "Save", this.savedPath ? `Saved: ${this.savedPath} (+ .pub)` : "Writes the private key and a .pub file, by default to your .ssh folder.", saveBtn, copy);
+    const isFile = !!loadedFrom || !!this.savedPath;
+    step(
+      1,
+      loadedFrom ? "Key file" : "Save",
+      loadedFrom
+        ? `Using ${loadedFrom}. “Save as OpenSSH…” makes a converted copy if another program needs one.`
+        : this.savedPath
+          ? `Saved: ${this.savedPath} (+ .pub)`
+          : "Writes the private key and a .pub file, by default to your .ssh folder.",
+      saveBtn,
+      copy,
+    );
+    if (loadedFrom) saveBtn.textContent = "Save as OpenSSH…";
+    if (loadedFrom) saveBtn.className = "";
 
     const installBtn = el("button", "primary", "Install on server…");
     installBtn.addEventListener("click", () => void this.install());
     step(2, "Install on a server", "Adds the public key to ~/.ssh/authorized_keys through an open SSH tab.", installBtn);
 
-    const useBtn = el("button", "", "Use for a saved session…");
+    const useBtn = el("button", isFile ? "primary" : "", "Use for a saved session…");
     useBtn.disabled = !this.savedPath;
     useBtn.title = this.savedPath ? "" : "Save the key files first";
     useBtn.addEventListener("click", () => void this.useForSession());
@@ -165,6 +183,7 @@ export class KeysView {
       await invoke("key_save", { info: k, path, overwrite: true });
       this.savedPath = path;
       toast(`Saved ${path} and ${path}.pub`);
+      this.loadedFrom = null;
       this.renderResult();
     } catch (e) {
       toast(errText(e), "error");

@@ -689,8 +689,19 @@ async fn authenticate(handle: &mut Connected, cfg: &SessionConfig, secret: Optio
         }
         AuthMethod::Key => {
             let path = cfg.key_path.as_deref().ok_or_else(|| anyhow!("no key file configured"))?;
-            let key = load_secret_key(path, secret.filter(|s| !s.is_empty()))
-                .with_context(|| format!("could not load key {path}"))?;
+            if !std::path::Path::new(path).exists() {
+                bail!("key file not found: {path}");
+            }
+            let key = load_secret_key(path, secret.filter(|s| !s.is_empty())).map_err(|e| {
+                let msg = e.to_string().to_lowercase();
+                if secret.map_or(true, |s| s.is_empty()) && (msg.contains("encrypted") || msg.contains("passphrase")) {
+                    anyhow!("key {path} is protected — enter its passphrase when connecting")
+                } else if msg.contains("decrypt") || msg.contains("mac") || msg.contains("crypto") || msg.contains("passphrase") || msg.contains("encrypted") || msg.contains("padding") {
+                    anyhow!("wrong passphrase for key {path}")
+                } else {
+                    anyhow!("could not load key {path}: {e}")
+                }
+            })?;
             let hash = handle.best_supported_rsa_hash().await?.flatten();
             let res = handle
                 .authenticate_publickey(cfg.username.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash))
@@ -698,7 +709,7 @@ async fn authenticate(handle: &mut Connected, cfg: &SessionConfig, secret: Optio
             if res.success() {
                 Ok(())
             } else {
-                bail!("public key rejected by server")
+                bail!("public key rejected by server — make sure its public key is in ~/.ssh/authorized_keys for {} on the server (SSH keys tab → Install on server)", cfg.username)
             }
         }
     }
