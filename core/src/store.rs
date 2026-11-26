@@ -17,6 +17,8 @@ pub enum AuthMethod {
     #[default]
     Password,
     Key,
+    /// Keys held by an SSH agent: Bitwarden / 1Password / Windows OpenSSH agent, or Pageant (PuTTY, MobAgent).
+    Agent,
 }
 
 /// One saved session. Secrets (passwords, key passphrases) are never stored here.
@@ -38,6 +40,11 @@ pub struct SessionConfig {
     pub startup_command: Option<String>,
     /// For local sessions: id of a detected shell (see `shells::detect`).
     pub local_shell: Option<String>,
+    /// Where the password / key passphrase comes from: None = ask, "bitwarden" = Bitwarden item.
+    pub secret_source: Option<String>,
+    pub bitwarden_item: Option<String>,
+    /// Item name, for display only.
+    pub bitwarden_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use hubterm_core::bitwarden::{Bitwarden, BwItem, BwStatus};
 use hubterm_core::keys::{self, KeyInfo};
 use hubterm_core::{KnownHosts, Library, Manager, RemoteEntry, ShellInfo, Sink, TransferEvent, TunnelStatus};
 use serde::Serialize;
@@ -41,6 +42,7 @@ impl Sink for TauriSink {
 
 struct AppState {
     manager: Arc<Manager>,
+    bitwarden: Arc<Bitwarden>,
     library_path: PathBuf,
     library: Mutex<Library>,
 }
@@ -231,6 +233,47 @@ fn key_defaults(app: AppHandle) -> (String, String) {
 }
 
 #[tauri::command]
+fn key_needs_passphrase(path: String) -> bool {
+    keys::needs_passphrase(std::path::Path::new(&path))
+}
+
+// ------------------------------------------------------------- bitwarden
+// `bw` can take a few seconds (it starts Node), so every call runs off the UI thread.
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn bw_status(state: State<'_, AppState>) -> Result<BwStatus, String> {
+    let bw = state.bitwarden.clone();
+    blocking(move || Ok(bw.status())).await
+}
+
+#[tauri::command]
+async fn bw_unlock(state: State<'_, AppState>, master_password: String) -> Result<(), String> {
+    let bw = state.bitwarden.clone();
+    blocking(move || bw.unlock(&master_password).map_err(err)).await
+}
+
+#[tauri::command]
+fn bw_lock(state: State<AppState>) {
+    state.bitwarden.lock();
+}
+
+#[tauri::command]
+async fn bw_search(state: State<'_, AppState>, query: String) -> Result<Vec<BwItem>, String> {
+    let bw = state.bitwarden.clone();
+    blocking(move || bw.search(&query).map_err(err)).await
+}
+
+#[tauri::command]
+async fn bw_password(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
+    let bw = state.bitwarden.clone();
+    blocking(move || bw.password(&item_id).map_err(err)).await
+}
+
+#[tauri::command]
 fn forget_host(state: State<AppState>, host: String, port: u16) {
     state.manager.known_hosts().forget(&host, port);
 }
@@ -244,7 +287,7 @@ pub fn run() {
             let manager = Manager::new(Arc::new(TauriSink(app.handle().clone())), known_hosts);
             let library_path = dir.join("sessions.json");
             let library = Library::load(&library_path);
-            app.manage(AppState { manager, library_path, library: Mutex::new(library) });
+            app.manage(AppState { manager, bitwarden: Arc::new(Bitwarden::default()), library_path, library: Mutex::new(library) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -275,7 +318,13 @@ pub fn run() {
             key_load,
             key_save,
             key_install,
-            key_defaults
+            key_defaults,
+            key_needs_passphrase,
+            bw_status,
+            bw_unlock,
+            bw_lock,
+            bw_search,
+            bw_password
         ])
         .run(tauri::generate_context!())
         .expect("error while running HubTerm");

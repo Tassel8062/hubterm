@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.3.1** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.4.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -12,7 +12,11 @@ Current version: **0.3.1** — terminals, SSH session manager, SFTP browser + ed
 - Session card printed above the shell prompt on every SSH connect
 - Quick-connect bar (`user@host[:port]`), multi-exec (keystrokes to all open terminals)
 - Output highlighting for errors / warnings / successes (toggle in toolbar)
-- Passwords and passphrases are asked per connection and never written to disk
+- Passwords and passphrases are never written to disk; they are kept in memory until HubTerm closes
+- **Smarter prompts** (v0.4): key files are checked first and only passphrase-protected keys ask for one
+- **SSH agent login** (v0.4): Bitwarden desktop's SSH agent, 1Password, the Windows OpenSSH agent, or Pageant/MobAgent
+- **Bitwarden passwords** (v0.4): link a session to a Bitwarden login item; unlocked once per run via the official
+  `bw` CLI (`winget install Bitwarden.CLI`), session key kept only in memory
 - **SFTP sidebar** (v0.2): opens automatically after an SSH login, on the same connection (no second login)
   - browse, hidden-files toggle, editable path bar, keyboard (Enter, Backspace, F2, F5, Delete, Ctrl+A)
   - drag files/folders from Windows Explorer onto it to upload (drop on a folder row to upload into it)
@@ -26,7 +30,7 @@ Current version: **0.3.1** — terminals, SSH session manager, SFTP browser + ed
 
 ## Not built yet (buttons are greyed out or absent)
 Dragging files *out* to Explorer (use Download), macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
-bundled Unix toolset, master-password credential vault, text/folder diff, network utilities.
+bundled Unix toolset, text/folder diff, network utilities.
 
 ## Build on Windows
 Prerequisites: Rust (stable, MSVC toolchain), Node 20+, Visual Studio Build Tools ("Desktop development with C++"),

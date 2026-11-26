@@ -12,6 +12,7 @@ import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
 import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
 import { KeysView } from "./keys";
+import { forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
 
 // ------------------------------------------------------------------ types
 
@@ -23,8 +24,11 @@ interface SessionConfig {
   host: string;
   port: number;
   username: string;
-  auth: "password" | "key";
+  auth: "password" | "key" | "agent";
   key_path: string | null;
+  secret_source?: string | null;
+  bitwarden_item?: string | null;
+  bitwarden_name?: string | null;
   jump_host_id: string | null;
   startup_command: string | null;
   local_shell: string | null;
@@ -247,7 +251,10 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
 
   for (const chunk of earlyData.get(backendId) ?? []) writeToPane(pane, chunk);
   earlyData.delete(backendId);
-  if (readyEarly.delete(backendId)) pane.ready = true;
+  if (readyEarly.delete(backendId)) {
+    pane.ready = true;
+    rememberSecrets(secrets);
+  }
   setFocus(pane);
   requestAnimationFrame(() => fit.fit());
   return pane;
@@ -472,7 +479,7 @@ function openTool(kind: "tunnels" | "keys") {
         const cfg = library.sessions.find((s) => s.id === sessionId);
         if (!cfg) return Promise.resolve(undefined);
         const open = allPanes().find((p) => p.cfgId === cfg.id && Object.keys(p.secrets).length);
-        return open ? Promise.resolve(open.secrets) : askSecrets(chainFor(cfg));
+        return open ? Promise.resolve(open.secrets) : resolveSecrets(chainFor(cfg));
       },
       onRunningCountChange: setTunnelBadge,
     });
@@ -535,7 +542,7 @@ async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string,
   if (!secrets) {
     // Reuse secrets from another open tab of the same session so a second tab doesn't ask again.
     const open = allPanes().find((p) => p.cfgId === cfg.id && Object.keys(p.secrets).length);
-    secrets = open?.secrets ?? (await askSecrets(chainFor(cfg)));
+    secrets = open?.secrets ?? (await resolveSecrets(chainFor(cfg)));
     if (!secrets) return;
   }
   try {
@@ -552,6 +559,11 @@ async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string,
 async function reconnect(pane: Pane) {
   const cfg = library.sessions.find((s) => s.id === pane.cfgId);
   if (!cfg) return;
+  if (!Object.keys(pane.secrets).length) {
+    const fresh = await resolveSecrets(chainFor(cfg));
+    if (!fresh) return;
+    pane.secrets = fresh;
+  }
   try {
     pane.term.write("\r\n");
     const id = await invoke<string>("open_ssh", { sessionId: cfg.id, secrets: pane.secrets, cols: pane.term.cols, rows: pane.term.rows });
@@ -709,7 +721,33 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const host = inp(c.host, "text", "hostname or IP");
   const port = inp(String(c.port || 22), "number");
   const user = inp(c.username);
-  const auth = sel([["password", "Password (asked on connect)"], ["key", "Private key file"]], c.auth);
+  const auth = sel(
+    [
+      ["password", "Password"],
+      ["key", "Private key file"],
+      ["agent", "SSH agent (Bitwarden, Pageant/MobAgent, Windows agent)"],
+    ],
+    c.auth,
+  );
+  const source = sel([["ask", "Ask when connecting"], ["bitwarden", "Bitwarden item"]], c.secret_source === "bitwarden" ? "bitwarden" : "ask");
+  let bwItem = c.bitwarden_item ?? null;
+  let bwName = c.bitwarden_name ?? null;
+  const bwLabel = el("span", "bw-chosen");
+  const bwPick = el("button", "", "Choose…");
+  bwPick.type = "button";
+  const showBw = () => (bwLabel.textContent = bwName ? `🛡 ${bwName}` : "no item chosen");
+  showBw();
+  bwPick.addEventListener("click", async () => {
+    const item = await pickBitwardenItem(name.value.trim() || host.value.trim());
+    if (item) {
+      bwItem = item.id;
+      bwName = item.name;
+      showBw();
+    }
+  });
+  const sourceRow = el("div", "pair");
+  sourceRow.append(source, bwLabel, bwPick);
+  const agentNote = el("div", "note", "Uses keys from a running SSH agent — e.g. Bitwarden desktop with its SSH agent turned on. Bitwarden asks you to approve each login.");
   const key = inp(c.key_path ?? "", "text", String.raw`C:\Users\you\.ssh\id_ed25519`);
   const keyRow = el("div", "pair");
   const browse = el("button", "", "Browse…");
@@ -723,16 +761,27 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const jump = sel([["", "None"], ...library.sessions.filter((s) => s.kind === "ssh" && s.id !== c.id).map((s) => [s.id, s.name] as [string, string])], c.jump_host_id ?? "");
   const startup = inp(c.startup_command ?? "", "text", "run after login (optional)");
   const shellSel = sel(shells.map((s) => [s.id, s.name] as [string, string]), c.local_shell ?? shells[0]?.id ?? "");
-  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), field("Jump host", jump), field("Startup cmd", startup)];
+  const sourceField = field("Password from", sourceRow);
+  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), sourceField, agentNote, field("Jump host", jump), field("Startup cmd", startup)];
   const localRows = [field("Shell", shellSel)];
   body.append(field("Type", kind), field("Name", name), field("Folder", folderIn), ...sshRows, ...localRows);
   const sync = () => {
     sshRows.forEach((r) => (r.style.display = kind.value === "ssh" ? "" : "none"));
     localRows.forEach((r) => (r.style.display = kind.value === "local" ? "" : "none"));
-    if (kind.value === "ssh") sshRows[4].style.display = auth.value === "key" ? "" : "none";
+    if (kind.value === "ssh") {
+      sshRows[4].style.display = auth.value === "key" ? "" : "none";
+      sourceField.style.display = auth.value === "agent" ? "none" : "";
+      agentNote.style.display = auth.value === "agent" ? "" : "none";
+      (sourceField.firstChild as HTMLElement).textContent = auth.value === "key" ? "Passphrase from" : "Password from";
+      bwLabel.style.display = bwPick.style.display = source.value === "bitwarden" ? "" : "none";
+    }
   };
   kind.addEventListener("change", sync);
   auth.addEventListener("change", sync);
+  source.addEventListener("change", () => {
+    sync();
+    if (source.value === "bitwarden" && !bwItem) bwPick.click();
+  });
   sync();
 
   modal(existing ? "Edit session" : "New session", body, () => {
@@ -741,7 +790,14 @@ function editSession(existing: SessionConfig | null, folder = "") {
     c.host = host.value.trim();
     c.port = parseInt(port.value, 10) || 22;
     c.username = user.value.trim();
-    c.auth = auth.value as "password" | "key";
+    c.auth = auth.value as "password" | "key" | "agent";
+    c.secret_source = source.value === "bitwarden" && c.auth !== "agent" ? "bitwarden" : null;
+    c.bitwarden_item = c.secret_source ? bwItem : null;
+    c.bitwarden_name = c.secret_source ? bwName : null;
+    if (c.secret_source && !c.bitwarden_item) {
+      toast("Choose the Bitwarden item, or set “Password from” back to Ask", "error");
+      return false;
+    }
     c.key_path = key.value.trim().replace(/^"(.*)"$/, "$1") || null;
     c.jump_host_id = jump.value || null;
     c.startup_command = startup.value.trim() || null;
@@ -760,31 +816,6 @@ function editSession(existing: SessionConfig | null, folder = "") {
     else library.sessions.push(c);
     void saveLibrary();
     return true;
-  });
-}
-
-/** Asks for a password / key passphrase for every session in the connection chain. */
-function askSecrets(chain: SessionConfig[]): Promise<Record<string, string> | undefined> {
-  return new Promise((resolve) => {
-    const body = el("div");
-    const inputs: [SessionConfig, HTMLInputElement][] = [];
-    for (const s of chain) {
-      const label = s.auth === "password" ? `Password for ${s.username}@${s.host}` : `Key passphrase for ${s.name} (blank if none)`;
-      const i = inp("", "password");
-      inputs.push([s, i]);
-      body.appendChild(field(label, i));
-    }
-    body.appendChild(el("div", "note", "Used for this connection only, never saved to disk."));
-    modal(
-      `Connect to ${chain[0].name}`,
-      body,
-      () => {
-        resolve(Object.fromEntries(inputs.map(([s, i]) => [s.id, i.value])));
-        return true;
-      },
-      "Connect",
-      () => resolve(undefined),
-    );
   });
 }
 
@@ -916,6 +947,7 @@ async function boot() {
       return;
     }
     pane.ready = true;
+    rememberSecrets(pane.secrets);
     sftp.markReady(pane.backendId);
     if (focusedPane === pane) {
       syncSftp();
@@ -932,6 +964,12 @@ async function boot() {
     pane.alive = false;
     pane.ready = false;
     pane.el.classList.add("dead");
+    // A wrong or changed password: forget it so the next attempt asks again.
+    if (pane.cfgId && /authentication failed|passphrase|rejected|password required/i.test(ev.payload.reason ?? "")) {
+      const cfg = library.sessions.find((s) => s.id === pane.cfgId);
+      if (cfg) forgetSecrets(chainFor(cfg).map((s) => s.id));
+      pane.secrets = {};
+    }
     sftp.forget(pane.backendId);
     if (pane.cfgId) pane.term.write("\r\n\x1b[90m[session ended — press Enter to reconnect, or close this pane]\x1b[0m\r\n");
     else pane.term.write("\r\n\x1b[90m[process exited — close this pane]\x1b[0m\r\n");
@@ -1010,6 +1048,17 @@ async function boot() {
     } else if (!(e.target as HTMLElement).closest("input, textarea, .cm-editor")) e.preventDefault();
   });
 
+  setSecretHooks({
+    runInShell: (command) => {
+      void (async () => {
+        const shell = shells.find((s) => s.id === "pwsh") ?? shells.find((s) => s.id === "powershell") ?? shells[0];
+        await openLocal(shell?.id ?? null);
+        const pane = focusedPane;
+        if (pane) setTimeout(() => void invoke("term_write", { id: pane.backendId, data: toB64(enc.encode(command + "\r")) }), 1200);
+      })();
+    },
+  });
+  void initBitwardenBadge();
   setupSidebarResize();
   await setupDragDrop();
   setSidebar("sessions");

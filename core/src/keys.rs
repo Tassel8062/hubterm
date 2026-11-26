@@ -88,6 +88,30 @@ pub fn load(path: &Path, passphrase: Option<&str>, new_passphrase: Option<&str>)
     export(&key, new_passphrase)
 }
 
+/// True when the key file is protected by a passphrase (so the user must be asked for one).
+/// Unreadable or missing files return false; the login attempt then reports the real problem.
+pub fn needs_passphrase(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    if decode_secret_key(&text, None).is_ok() {
+        return false;
+    }
+    let t = text.trim_start();
+    if t.starts_with("PuTTY-User-Key-File-") {
+        return text.lines().any(|l| l.starts_with("Encryption:") && !l.contains("none"));
+    }
+    if t.contains("ENCRYPTED") || t.contains("Proc-Type: 4,ENCRYPTED") {
+        return true;
+    }
+    // OpenSSH format: encrypted keys fail to decode without a passphrase but decode with any
+    // passphrase attempt failing differently; check the cipher name in the header.
+    if t.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        if let Ok(key) = russh::keys::ssh_key::PrivateKey::from_openssh(t) {
+            return key.is_encrypted();
+        }
+    }
+    false
+}
+
 /// Writes the private key and `<path>.pub`. Refuses to overwrite unless asked.
 pub fn save(info: &KeyInfo, path: &Path, overwrite: bool) -> Result<()> {
     let pub_path = public_path(path);
@@ -197,6 +221,14 @@ mod tests {
             // and the result can be used by the SSH login code
             decode_secret_key(&again.private_openssh, None).unwrap();
         }
+        assert!(needs_passphrase(&dir.join("id_ed25519")));
+        let plain = generate("ed25519", "x", None).unwrap();
+        save(&plain, &dir.join("plain"), false).unwrap();
+        assert!(!needs_passphrase(&dir.join("plain")));
+        assert!(!needs_passphrase(&dir.join("missing")));
+        let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        assert!(needs_passphrase(&fx.join("id_ed25519_enc.ppk")));
+        assert!(!needs_passphrase(&fx.join("id_ed25519.ppk")));
         assert_eq!(generate("ed25519", "x", None).unwrap().algorithm, "ED25519");
         assert_eq!(generate("rsa-2048", "x", None).unwrap().algorithm, "RSA 2048");
         assert_eq!(generate("ecdsa-p256", "x", None).unwrap().algorithm, "ECDSA P-256");

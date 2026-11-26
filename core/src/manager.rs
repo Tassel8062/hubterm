@@ -5,7 +5,7 @@ use crate::store::{AuthMethod, HostKeyCheck, KnownHosts, Library, SessionConfig,
 use anyhow::{anyhow, bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use russh::client::{self, Handle};
-use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{load_secret_key, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use std::collections::HashMap;
@@ -590,7 +590,7 @@ fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
         .unwrap_or_else(|| "none".into());
     let rows = [
         ("Host".to_string(), format!("{}@{}:{}", cfg.username, cfg.host, cfg.port)),
-        ("Auth".to_string(), match cfg.auth { AuthMethod::Password => "password".into(), AuthMethod::Key => "public key".into() }),
+        ("Auth".to_string(), match cfg.auth { AuthMethod::Password => "password".into(), AuthMethod::Key => "public key".into(), AuthMethod::Agent => "SSH agent".into() }),
         ("Jump host".to_string(), jump),
         ("SFTP browser".to_string(), "enabled (left sidebar)".to_string()),
         ("X11-forwarding".to_string(), "off".to_string()),
@@ -663,8 +663,80 @@ impl client::Handler for ClientHandler {
 
 type Connected = Handle<ClientHandler>;
 
+/// Tries every key the agent offers. The server is asked first whether it accepts a key, so the agent
+/// (and e.g. Bitwarden's approval prompt) is only asked to sign with a key that will work.
+/// Returns Ok(true) on success, Ok(false) if no key was accepted.
+async fn auth_with_agent<S>(handle: &mut Connected, user: &str, mut agent: russh::keys::agent::client::AgentClient<S>, keys_seen: &mut usize) -> Result<bool>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let identities = agent.request_identities().await.map_err(|e| anyhow!("SSH agent didn't answer: {e}"))?;
+    *keys_seen += identities.len();
+    for id in identities {
+        let key = id.public_key().into_owned();
+        let hash = if matches!(key.algorithm(), Algorithm::Rsa { .. }) { handle.best_supported_rsa_hash().await?.flatten() } else { None };
+        match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
+            Ok(r) if r.success() => return Ok(true),
+            Ok(_) => continue,
+            Err(e) => bail!("the SSH agent refused to sign ({e}) — did you approve the request in Bitwarden / your agent?"),
+        }
+    }
+    Ok(false)
+}
+
+async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Result<()> {
+    use russh::keys::agent::client::AgentClient;
+    let mut problems = Vec::new();
+    let mut keys_seen = 0usize;
+
+    // Explicit socket (tests, or a non-default agent).
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("HUBTERM_SSH_AUTH_SOCK").or_else(|| std::env::var_os("SSH_AUTH_SOCK")) {
+        match AgentClient::connect_uds(&path).await {
+            Ok(agent) => {
+                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                    return Ok(());
+                }
+            }
+            Err(e) => problems.push(format!("agent socket: {e}")),
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Bitwarden, 1Password and the Windows OpenSSH agent all serve this pipe.
+        match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+            Ok(agent) => {
+                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                    return Ok(());
+                }
+            }
+            Err(_) => problems.push("no OpenSSH-style agent is running (Bitwarden desktop with SSH agent enabled, or the Windows OpenSSH Authentication Agent service)".into()),
+        }
+        // Pageant / MobAgent.
+        match AgentClient::connect_pageant().await {
+            Ok(agent) => {
+                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                    return Ok(());
+                }
+            }
+            Err(_) => problems.push("Pageant isn't running".into()),
+        }
+    }
+    if keys_seen > 0 {
+        bail!(
+            "the server didn't accept any of the {keys_seen} key(s) your SSH agent offered — add the right public key to ~/.ssh/authorized_keys for {} (SSH keys tab → Install on server)",
+            cfg.username
+        );
+    }
+    if problems.is_empty() {
+        bail!("no SSH agent found");
+    }
+    bail!("no SSH agent keys available: {}. In Bitwarden: Settings → enable SSH agent, unlock the vault and add an SSH key item.", problems.join("; "))
+}
+
 async fn authenticate(handle: &mut Connected, cfg: &SessionConfig, secret: Option<&str>) -> Result<()> {
     match cfg.auth {
+        AuthMethod::Agent => authenticate_agent(handle, cfg).await,
         AuthMethod::Password => {
             let pw = secret.ok_or_else(|| anyhow!("password required"))?;
             let res = handle.authenticate_password(cfg.username.clone(), pw.to_string()).await?;

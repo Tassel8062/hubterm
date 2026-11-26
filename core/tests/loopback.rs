@@ -778,3 +778,42 @@ async fn putty_ppk_keys_log_in() {
         }
     }
 }
+
+// ------------------------------------------------------------------ SSH agent
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_agent_login() {
+    use russh::keys::agent::client::AgentClient;
+    // A real SSH agent (like Bitwarden's) on a socket, holding two keys; only the second is authorised.
+    let sock = tmpdir("agent").join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(russh::keys::agent::server::serve(tokio_stream::wrappers::UnixListenerStream::new(listener), ()));
+    let other = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let good = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let mut client = AgentClient::connect_uds(&sock).await.unwrap();
+    client.add_identity(&other, &[]).await.unwrap();
+    client.add_identity(&good, &[]).await.unwrap();
+
+    let remote = tmpdir("remote-agent");
+    std::fs::create_dir_all(remote.join(".ssh")).unwrap();
+    std::fs::write(remote.join(".ssh/authorized_keys"), format!("{}\n", good.public_key().to_openssh().unwrap())).unwrap();
+    let port = start_server_at(remote.clone()).await;
+
+    // SAFETY: only this test reads HUBTERM_SSH_AUTH_SOCK.
+    unsafe { std::env::set_var("HUBTERM_SSH_AUTH_SOCK", &sock) };
+    let sink = Arc::new(TransferSink::default());
+    let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-agent").join("kh.json"))));
+    let mut cfg = ssh_cfg(port);
+    cfg.auth = AuthMethod::Agent;
+    let lib = Library { folders: vec![], sessions: vec![cfg], tunnels: vec![] };
+    let id = m.open_ssh(lib.clone(), "s1", HashMap::new(), 80, 24).unwrap();
+    sink.wait_ready(&id).await;
+    assert!(sink.inner.text(&id).contains("Auth: SSH agent"));
+    m.close(&id);
+
+    // Agent has keys, but none authorised -> helpful message.
+    std::fs::write(remote.join(".ssh/authorized_keys"), "").unwrap();
+    let id = m.open_ssh(lib, "s1", HashMap::new(), 80, 24).unwrap();
+    assert!(sink.inner.wait_for(&id, "didn't accept any of the 2 key(s)").await, "{}", sink.inner.text(&id));
+}

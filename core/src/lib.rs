@@ -1,4 +1,5 @@
 //! hubterm-core: UI-independent session logic (saved sessions, local PTY shells, SSH).
+pub mod bitwarden;
 pub mod keys;
 pub mod manager;
 pub mod sftp;
