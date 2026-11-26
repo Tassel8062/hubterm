@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.2.0** — terminals, SSH session manager, and SFTP file browser with a built-in editor.
+Current version: **0.3.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -19,9 +19,13 @@ Current version: **0.2.0** — terminals, SSH session manager, and SFTP file bro
   - download / download-to (folders too), progress bars, cancel, “Show in folder”; never overwrites local files
   - rename, new folder, delete (recursive, with confirmation), copy path
 - **Remote file editor** (v0.2): double-click a text file to edit it in a tab with syntax highlighting; Ctrl+S saves
+- **SSH tunnels** (v0.3): saved Local (-L), Remote (-R) and SOCKS4/5 (-D) forwards through any saved session (jump hosts
+  included); start/stop, live connection and traffic counters, automatic reconnect, clear errors for busy ports
+- **SSH keys** (v0.3): generate Ed25519 / RSA / ECDSA with passphrase, open existing OpenSSH/PEM/PuTTY .ppk keys and
+  convert them, save with locked-down permissions, install the public key on a server in one click, switch a session to it
 
 ## Not built yet (buttons are greyed out or absent)
-Dragging files *out* to Explorer (use Download), tunnel manager, key generator, macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
+Dragging files *out* to Explorer (use Download), macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
 bundled Unix toolset, master-password credential vault, text/folder diff, network utilities.
 
 ## Build on Windows

@@ -1,5 +1,6 @@
 use crate::sftp::{self, Progress, RemoteEntry, TransferEvent};
 use crate::shells::{self, ShellInfo};
+use crate::tunnels::{self, RemoteForwards, TunnelConfig, TunnelKind, TunnelStats, TunnelStatus};
 use crate::store::{AuthMethod, HostKeyCheck, KnownHosts, Library, SessionConfig, SessionKind};
 use anyhow::{anyhow, bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -22,6 +23,18 @@ pub trait Sink: Send + Sync + 'static {
     fn ready(&self, _id: &str) {}
     /// Progress of an SFTP upload or download.
     fn transfer(&self, _ev: &TransferEvent) {}
+    /// State or traffic of a port-forwarding tunnel changed.
+    fn tunnel(&self, _st: &TunnelStatus) {}
+}
+
+struct RunningTunnel {
+    stop: Arc<tokio::sync::Notify>,
+    last: Arc<Mutex<TunnelStatus>>,
+}
+
+enum TunnelEnd {
+    Stopped,
+    Lost(String),
 }
 
 enum Cmd {
@@ -53,6 +66,7 @@ pub struct Manager {
     sessions: Mutex<HashMap<String, Entry>>,
     known_hosts: Arc<KnownHosts>,
     transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    tunnels: Mutex<HashMap<String, RunningTunnel>>,
 }
 
 impl Manager {
@@ -62,6 +76,7 @@ impl Manager {
             sessions: Mutex::new(HashMap::new()),
             known_hosts,
             transfers: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
         })
     }
 
@@ -177,7 +192,7 @@ impl Manager {
     ) -> Result<()> {
         self.say(id, &format!("\x1b[90mConnecting to {}@{}:{} …\x1b[0m", cfg.username, cfg.host, cfg.port));
         let mut notes = Vec::new();
-        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.known_hosts, &mut notes, 0).await?);
+        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.known_hosts, &mut notes, 0, None).await?);
         for n in &notes {
             self.say(id, &format!("\x1b[33m{n}\x1b[0m"));
         }
@@ -301,6 +316,10 @@ impl Manager {
     pub async fn sftp_rename(&self, id: &str, from: &str, to: &str) -> Result<()> {
         sftp::rename(&*self.sftp(id).await?, from, to).await
     }
+    /// Adds a public key to ~/.ssh/authorized_keys on the server behind an open SSH tab.
+    pub async fn install_public_key(&self, id: &str, public_line: &str) -> Result<String> {
+        crate::keys::install_public_key(&*self.sftp(id).await?, public_line).await
+    }
     pub async fn sftp_remove(&self, id: &str, path: &str) -> Result<()> {
         sftp::remove(&*self.sftp(id).await?, path).await
     }
@@ -378,6 +397,190 @@ impl Manager {
     }
 }
 
+impl Manager {
+    // -------------------------------------------------------------- tunnels
+
+    pub fn tunnel_statuses(&self) -> Vec<TunnelStatus> {
+        self.tunnels.lock().unwrap().values().map(|t| t.last.lock().unwrap().clone()).collect()
+    }
+
+    pub fn stop_tunnel(&self, tunnel_id: &str) {
+        if let Some(t) = self.tunnels.lock().unwrap().get(tunnel_id) {
+            t.stop.notify_one();
+        }
+    }
+
+    /// Starts a saved tunnel. Status changes arrive through `Sink::tunnel`.
+    /// It reconnects by itself if an established connection drops.
+    pub fn start_tunnel(self: &Arc<Self>, library: Library, tunnel_id: &str, secrets: HashMap<String, String>) -> Result<()> {
+        let cfg = library.tunnels.iter().find(|t| t.id == tunnel_id).cloned().ok_or_else(|| anyhow!("unknown tunnel"))?;
+        let session = library.find(&cfg.session_id).cloned().ok_or_else(|| anyhow!("the SSH session this tunnel uses was deleted"))?;
+        if session.kind != SessionKind::Ssh {
+            bail!("tunnels need an SSH session");
+        }
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let last = Arc::new(Mutex::new(TunnelStatus { id: cfg.id.clone(), state: "starting", ..Default::default() }));
+        {
+            let mut map = self.tunnels.lock().unwrap();
+            if map.contains_key(&cfg.id) {
+                bail!("tunnel is already running");
+            }
+            map.insert(cfg.id.clone(), RunningTunnel { stop: stop.clone(), last: last.clone() });
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let stats = Arc::new(TunnelStats::default());
+            let publish = |state: &'static str, msg: Option<String>, listen: Option<String>| {
+                let st = stats.snapshot(&cfg.id, state, msg, listen);
+                *last.lock().unwrap() = st.clone();
+                this.sink.tunnel(&st);
+            };
+            let mut ever_ran = false;
+            loop {
+                publish(if ever_ran { "reconnecting" } else { "starting" }, None, None);
+                let result = this.run_tunnel_once(&library, &session, &cfg, &secrets, &stats, &stop, &mut ever_ran, &publish).await;
+                match result {
+                    Ok(TunnelEnd::Stopped) => {
+                        publish("stopped", None, None);
+                        break;
+                    }
+                    Err(e) => {
+                        publish("error", Some(format!("{e:#}")), None);
+                        break;
+                    }
+                    Ok(TunnelEnd::Lost(why)) => {
+                        publish("reconnecting", Some(format!("{why} — retrying in 5 s")), None);
+                        tokio::select! {
+                            _ = stop.notified() => { publish("stopped", None, None); break; }
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        }
+                    }
+                }
+            }
+            this.tunnels.lock().unwrap().remove(&cfg.id);
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tunnel_once(
+        &self,
+        library: &Library,
+        session: &SessionConfig,
+        cfg: &TunnelConfig,
+        secrets: &HashMap<String, String>,
+        stats: &Arc<TunnelStats>,
+        stop: &Arc<tokio::sync::Notify>,
+        ever_ran: &mut bool,
+        publish: &(dyn Fn(&'static str, Option<String>, Option<String>) + Send + Sync),
+    ) -> Result<TunnelEnd> {
+        let forwards = (cfg.kind == TunnelKind::Remote).then(|| {
+            Arc::new(RemoteForwards { targets: Mutex::new(HashMap::new()), stats: stats.clone() })
+        });
+        let mut notes = Vec::new();
+        let connected = connect_chain(library, session, secrets, &self.known_hosts, &mut notes, 0, forwards.clone()).await;
+        let handle = match connected {
+            Ok(h) => Arc::new(h),
+            // After a drop, keep retrying (network may be down); first connection errors are final.
+            Err(e) if *ever_ran => return Ok(TunnelEnd::Lost(format!("{e:#}"))),
+            Err(e) => return Err(e),
+        };
+        let mut conns = tokio::task::JoinSet::new();
+        let host = if cfg.listen_host.trim().is_empty() { "127.0.0.1".to_string() } else { cfg.listen_host.trim().to_string() };
+
+        let mut remote_label = None;
+        let listener = match cfg.kind {
+            TunnelKind::Local | TunnelKind::Dynamic => {
+                let l = tokio::net::TcpListener::bind((host.as_str(), cfg.listen_port))
+                    .await
+                    .map_err(|e| tunnels::bind_error(&host, cfg.listen_port, e))?;
+                publish("running", None, Some(l.local_addr()?.to_string()));
+                Some(l)
+            }
+            TunnelKind::Remote => {
+                let port = handle
+                    .tcpip_forward(host.clone(), cfg.listen_port as u32)
+                    .await
+                    .map_err(|e| anyhow!("the server refused to listen on {host}:{} ({e}). Check AllowTcpForwarding / GatewayPorts in its sshd_config", cfg.listen_port))?;
+                let port = if port == 0 { cfg.listen_port as u32 } else { port };
+                let target = (cfg.target_host.clone(), cfg.target_port);
+                if let Some(f) = &forwards {
+                    let mut t = f.targets.lock().unwrap();
+                    t.insert(port, target.clone());
+                    t.insert(cfg.listen_port as u32, target);
+                }
+                let label = format!("{host}:{port} on {}", session.name);
+                publish("running", None, Some(label.clone()));
+                remote_label = Some(label);
+                None
+            }
+        };
+        *ever_ran = true;
+
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut last_seen = (u64::MAX, 0, 0, 0);
+        let listen_label = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.to_string()).or(remote_label);
+        let end = loop {
+            tokio::select! {
+                _ = stop.notified() => break TunnelEnd::Stopped,
+                _ = tick.tick() => {
+                    if handle.is_closed() {
+                        break TunnelEnd::Lost("SSH connection lost".into());
+                    }
+                    while conns.try_join_next().is_some() {}
+                    let now = (stats.active.load(Ordering::Relaxed), stats.total.load(Ordering::Relaxed), stats.up.load(Ordering::Relaxed), stats.down.load(Ordering::Relaxed));
+                    if now != last_seen {
+                        last_seen = now;
+                        publish("running", None, listen_label.clone());
+                    }
+                }
+                accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
+                    let Ok((mut sock, peer)) = accepted else { continue };
+                    let handle = handle.clone();
+                    let stats = stats.clone();
+                    let kind = cfg.kind;
+                    let (th, tp) = (cfg.target_host.clone(), cfg.target_port);
+                    conns.spawn(async move {
+                        let (host, port, v4) = if kind == TunnelKind::Dynamic {
+                            let mut first = [0u8; 1];
+                            let v4 = sock.peek(&mut first).await.map(|_| first[0] == 4).unwrap_or(false);
+                            match tunnels::socks_handshake(&mut sock).await {
+                                Ok(req) => (req.host, req.port, v4),
+                                Err(_) => return,
+                            }
+                        } else {
+                            (th, tp, false)
+                        };
+                        let channel = handle
+                            .channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32)
+                            .await;
+                        match channel {
+                            Ok(ch) => {
+                                if kind == TunnelKind::Dynamic && tunnels::socks_reply(&mut sock, v4, true).await.is_err() {
+                                    return;
+                                }
+                                tunnels::bridge(sock, ch.into_stream(), stats).await;
+                            }
+                            Err(_) => {
+                                if kind == TunnelKind::Dynamic {
+                                    let _ = tunnels::socks_reply(&mut sock, v4, false).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        };
+        conns.abort_all();
+        drop(listener);
+        if cfg.kind == TunnelKind::Remote {
+            let _ = handle.cancel_tcpip_forward(host.clone(), cfg.listen_port as u32).await;
+        }
+        let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        Ok(end)
+    }
+}
+
 fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
     let jump = cfg
         .jump_host_id
@@ -412,10 +615,33 @@ struct ClientHandler {
     known_hosts: Arc<KnownHosts>,
     /// Filled in during the handshake so the caller can show it to the person.
     note: Arc<Mutex<Option<String>>>,
+    /// Dropped together with this connection; tells the jump host connection to close too.
+    _jump_guard: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Set for tunnel connections that use remote (-R) forwarding.
+    forwards: Option<Arc<RemoteForwards>>,
 }
 
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(fwd) = self.forwards.clone() else { return Ok(()) }; // dropping `reply` rejects
+        let target = fwd.targets.lock().unwrap().get(&connected_port).cloned();
+        if let Some(target) = target {
+            reply.accept().await;
+            tunnels::spawn_remote_forward(channel.into_stream(), target, fwd.stats.clone());
+        }
+        Ok(())
+    }
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
@@ -494,30 +720,35 @@ fn connect_chain<'a>(
     known_hosts: &'a Arc<KnownHosts>,
     notes: &'a mut Vec<String>,
     depth: u8,
+    forwards: Option<Arc<RemoteForwards>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connected>> + Send + 'a>> {
     Box::pin(async move {
         if depth > 4 {
             bail!("jump host chain too deep");
         }
         let note = Arc::new(Mutex::new(None));
-        let handler = ClientHandler {
+        let mut handler = ClientHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             known_hosts: known_hosts.clone(),
             note: note.clone(),
+            _jump_guard: None,
+            forwards,
         };
         let mut handle = match cfg.jump_host_id.as_deref().filter(|j| !j.is_empty()) {
             Some(jump_id) => {
                 let jump = library.find(jump_id).ok_or_else(|| anyhow!("jump host no longer exists"))?;
-                let jump_handle = connect_chain(library, jump, secrets, known_hosts, notes, depth + 1).await?;
+                let jump_handle = connect_chain(library, jump, secrets, known_hosts, notes, depth + 1, None).await?;
                 let channel = jump_handle
                     .channel_open_direct_tcpip(cfg.host.clone(), cfg.port as u32, "127.0.0.1", 0)
                     .await
                     .with_context(|| format!("jump host {} could not reach {}:{}", jump.name, cfg.host, cfg.port))?;
-                // Keep the jump connection alive for as long as the tunnelled session lives.
+                // Keep the jump connection open exactly as long as the connection through it.
+                let (guard, released) = tokio::sync::oneshot::channel::<()>();
+                handler._jump_guard = Some(guard);
                 tokio::spawn(async move {
-                    let _keep = jump_handle;
-                    std::future::pending::<()>().await;
+                    let _ = released.await;
+                    let _ = jump_handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
                 });
                 client::connect_stream(ssh_config(), channel.into_stream(), handler).await?
             }

@@ -54,10 +54,36 @@ impl server::Handler for TestServer {
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         Ok(if user == "alice" && password == "secret" { Auth::Accept } else { Auth::reject() })
     }
+    /// Accepts keys listed in <root>/.ssh/authorized_keys, like sshd.
+    async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        let file = std::fs::read_to_string(self.root.join(".ssh").join("authorized_keys")).unwrap_or_default();
+        let wanted = key.public_key.key_data();
+        let ok = user == "alice"
+            && file.lines().filter_map(|l| russh::keys::PublicKey::from_openssh(l.trim()).ok()).any(|k| k.key_data() == wanted);
+        Ok(if ok { Auth::Accept } else { Auth::reject() })
+    }
     async fn channel_open_session(&mut self, c: Channel<Msg>, reply: server::ChannelOpenHandle, _s: &mut Session) -> Result<(), Self::Error> {
         self.channels.lock().unwrap().insert(c.id(), c);
         reply.accept().await;
         Ok(())
+    }
+    async fn tcpip_forward(&mut self, address: &str, port: &mut u32, s: &mut Session) -> Result<bool, Self::Error> {
+        let Ok(listener) = tokio::net::TcpListener::bind((address, *port as u16)).await else { return Ok(false) };
+        let actual = listener.local_addr().unwrap().port() as u32;
+        *port = actual;
+        let handle = s.handle();
+        let addr = address.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                if let Ok(ch) = handle.channel_open_forwarded_tcpip(addr.clone(), actual, peer.ip().to_string(), peer.port() as u32).await {
+                    tokio::spawn(async move {
+                        let mut st = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut st, &mut sock).await;
+                    });
+                }
+            }
+        });
+        Ok(true)
     }
     async fn subsystem_request(&mut self, ch: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
         let channel = self.channels.lock().unwrap().remove(&ch);
@@ -156,7 +182,7 @@ async fn ssh_password_login_and_io() {
     let port = start_server().await;
     let (m, sink, _) = manager();
     let cfg = ssh_cfg(port);
-    let lib = Library { folders: vec![], sessions: vec![cfg] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![cfg] };
     let secrets = HashMap::from([("s1".to_string(), "secret".to_string())]);
     let id = m.open_ssh(lib, "s1", secrets, 80, 24).unwrap();
     assert!(sink.wait_for(&id, "welcome-from-test-server").await, "output: {}", sink.text(&id));
@@ -170,7 +196,7 @@ async fn ssh_password_login_and_io() {
 async fn ssh_wrong_password_reports_error() {
     let port = start_server().await;
     let (m, sink, _) = manager();
-    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![ssh_cfg(port)] };
     let secrets = HashMap::from([("s1".to_string(), "nope".to_string())]);
     let id = m.open_ssh(lib, "s1", secrets, 80, 24).unwrap();
     assert!(sink.wait_for(&id, "authentication failed").await, "output: {}", sink.text(&id));
@@ -180,7 +206,7 @@ async fn ssh_wrong_password_reports_error() {
 async fn ssh_host_key_change_is_rejected() {
     let port1 = start_server().await;
     let (m, sink, _) = manager();
-    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port1)] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![ssh_cfg(port1)] };
     let secrets = HashMap::from([("s1".to_string(), "secret".to_string())]);
     let a = m.open_ssh(lib.clone(), "s1", secrets.clone(), 80, 24).unwrap();
     assert!(sink.wait_for(&a, "welcome-from-test-server").await);
@@ -191,7 +217,7 @@ async fn ssh_host_key_change_is_rejected() {
     cfg2.id = "s2".into();
     m.known_hosts().forget("127.0.0.1", port2);
     m.known_hosts().check_and_remember("127.0.0.1", port2, "SHA256:bogus");
-    let lib2 = Library { folders: vec![], sessions: vec![cfg2] };
+    let lib2 = Library { tunnels: vec![], folders: vec![], sessions: vec![cfg2] };
     let secrets2 = HashMap::from([("s2".to_string(), "secret".to_string())]);
     let b = m.open_ssh(lib2, "s2", secrets2, 80, 24).unwrap();
     assert!(sink.wait_for(&b, "HOST KEY CHANGED").await, "output: {}", sink.text(&b));
@@ -208,7 +234,7 @@ async fn ssh_through_jump_host() {
     let mut target = ssh_cfg(target_port);
     target.id = "t".into();
     target.jump_host_id = Some("j".into());
-    let lib = Library { folders: vec![], sessions: vec![jump, target] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![jump, target] };
     let secrets = HashMap::from([("j".to_string(), "secret".to_string()), ("t".to_string(), "secret".to_string())]);
     let id = m.open_ssh(lib, "t", secrets, 80, 24).unwrap();
     assert!(sink.wait_for(&id, "welcome-from-test-server").await, "output: {}", sink.text(&id));
@@ -371,6 +397,7 @@ struct TransferSink {
     inner: Collect,
     ready: Mutex<Vec<String>>,
     transfers: Mutex<Vec<hubterm_core::TransferEvent>>,
+    tunnels: Mutex<Vec<hubterm_core::TunnelStatus>>,
 }
 impl Sink for TransferSink {
     fn data(&self, id: &str, b: &[u8]) {
@@ -384,6 +411,9 @@ impl Sink for TransferSink {
     }
     fn transfer(&self, ev: &hubterm_core::TransferEvent) {
         self.transfers.lock().unwrap().push(ev.clone());
+    }
+    fn tunnel(&self, st: &hubterm_core::TunnelStatus) {
+        self.tunnels.lock().unwrap().push(st.clone());
     }
 }
 impl TransferSink {
@@ -420,7 +450,7 @@ async fn sftp_browse_edit_transfer_delete() {
     let sink = Arc::new(TransferSink::default());
     let dir = tmpdir("cfg");
     let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(dir.join("kh.json"))));
-    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![ssh_cfg(port)] };
     let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
     sink.wait_ready(&id).await;
     let r = |p: &str| format!("/{p}");
@@ -478,7 +508,7 @@ async fn sftp_cancel_removes_partial_file() {
     let port = start_server_at(remote.clone()).await;
     let sink = Arc::new(TransferSink::default());
     let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-c").join("kh.json"))));
-    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)] };
+    let lib = Library { tunnels: vec![], folders: vec![], sessions: vec![ssh_cfg(port)] };
     let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
     sink.wait_ready(&id).await;
     let local = tmpdir("local-c");
@@ -487,4 +517,234 @@ async fn sftp_cancel_removes_partial_file() {
     let done = sink.wait_finished(1).await;
     assert_eq!(done[0].error.as_deref(), Some("cancelled"));
     assert!(!local.join("big.bin").exists(), "partial download should be removed");
+}
+
+// ------------------------------------------------------------------ tunnels
+
+use hubterm_core::{TunnelConfig, TunnelKind};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A TCP service that echoes with a prefix, standing in for e.g. a NAS web UI.
+async fn echo_service(prefix: &'static str) -> u16 {
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = prefix.as_bytes().to_vec();
+                    out.extend_from_slice(&buf[..n]);
+                    if s.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+impl TransferSink {
+    async fn wait_tunnel(&self, id: &str, state: &str) -> hubterm_core::TunnelStatus {
+        for _ in 0..400 {
+            if let Some(st) = self.tunnels.lock().unwrap().iter().rev().find(|t| t.id == id && t.state == state) {
+                return st.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("tunnel {id} never reached {state}: {:?}", self.tunnels.lock().unwrap());
+    }
+}
+
+fn tunnel(id: &str, kind: TunnelKind, listen_port: u16, target_port: u16) -> TunnelConfig {
+    TunnelConfig {
+        id: id.into(),
+        name: id.into(),
+        session_id: "s1".into(),
+        kind,
+        listen_host: "127.0.0.1".into(),
+        listen_port,
+        target_host: "127.0.0.1".into(),
+        target_port,
+    }
+}
+
+async fn roundtrip(port: u16, msg: &[u8]) -> Vec<u8> {
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(msg).await.unwrap();
+    let mut buf = vec![0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await.unwrap().unwrap();
+    buf.truncate(n);
+    buf
+}
+
+fn listen_port(st: &hubterm_core::TunnelStatus) -> u16 {
+    let l = st.listen.clone().unwrap();
+    l.split(' ').next().unwrap().rsplit(':').next().unwrap().parse().unwrap()
+}
+
+async fn tunnel_env(tunnels: Vec<TunnelConfig>) -> (Arc<Manager>, Arc<TransferSink>, Library) {
+    let port = start_server().await;
+    let sink = Arc::new(TransferSink::default());
+    let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-t").join("kh.json"))));
+    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)], tunnels };
+    (m, sink, lib)
+}
+
+fn pw() -> HashMap<String, String> {
+    HashMap::from([("s1".into(), "secret".into())])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_local_forward() {
+    let svc = echo_service("svc:").await;
+    let (m, sink, lib) = tunnel_env(vec![tunnel("L", TunnelKind::Local, 0, svc)]).await;
+    m.start_tunnel(lib.clone(), "L", pw()).unwrap();
+    let st = sink.wait_tunnel("L", "running").await;
+    let port = listen_port(&st);
+    assert_eq!(roundtrip(port, b"hello").await, b"svc:hello");
+    assert_eq!(roundtrip(port, b"again").await, b"svc:again", "second connection works too");
+    // traffic counters arrive on the 1 s status tick
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let st = sink.tunnels.lock().unwrap().iter().rev().find(|t| t.id == "L").cloned().unwrap();
+    assert!(st.total >= 2 && st.bytes_up >= 10 && st.bytes_down >= 18, "{st:?}");
+    assert!(m.start_tunnel(lib, "L", pw()).is_err(), "can't start twice");
+    m.stop_tunnel("L");
+    sink.wait_tunnel("L", "stopped").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "listener closed after stop");
+    assert!(m.tunnel_statuses().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_socks5_and_socks4a() {
+    let svc = echo_service("socks:").await;
+    let (m, sink, lib) = tunnel_env(vec![tunnel("D", TunnelKind::Dynamic, 0, 0)]).await;
+    m.start_tunnel(lib, "D", pw()).unwrap();
+    let port = listen_port(&sink.wait_tunnel("D", "running").await);
+
+    // SOCKS5 with a host name
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    c.read_exact(&mut r).await.unwrap();
+    assert_eq!(r, [5, 0]);
+    let host = b"localhost";
+    let mut req = vec![5, 1, 0, 3, host.len() as u8];
+    req.extend_from_slice(host);
+    req.extend_from_slice(&svc.to_be_bytes());
+    c.write_all(&req).await.unwrap();
+    let mut rep = [0u8; 10];
+    c.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], 0, "SOCKS5 CONNECT succeeded");
+    c.write_all(b"x").await.unwrap();
+    let mut buf = [0u8; 7];
+    c.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"socks:x");
+
+    // SOCKS4 with an IP
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut req = vec![4, 1];
+    req.extend_from_slice(&svc.to_be_bytes());
+    req.extend_from_slice(&[127, 0, 0, 1, 0]);
+    c.write_all(&req).await.unwrap();
+    let mut rep = [0u8; 8];
+    c.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], 90, "SOCKS4 granted");
+    c.write_all(b"y").await.unwrap();
+    let mut buf = [0u8; 7];
+    c.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"socks:y");
+
+    // Unreachable target gets a failure reply, not a hang
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(&[5, 1, 0]).await.unwrap();
+    c.read_exact(&mut r).await.unwrap();
+    c.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 1]).await.unwrap(); // port 1: closed
+    let mut rep = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut rep)).await.unwrap().unwrap();
+    assert_ne!(rep[1], 0);
+    m.stop_tunnel("D");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_remote_forward() {
+    let svc = echo_service("pc:").await;
+    let (m, sink, lib) = tunnel_env(vec![tunnel("R", TunnelKind::Remote, 0, svc)]).await;
+    m.start_tunnel(lib, "R", pw()).unwrap();
+    let st = sink.wait_tunnel("R", "running").await;
+    // The "server" listens on loopback here; connecting to it should reach the PC-side service.
+    let port = listen_port(&st);
+    assert_ne!(port, 0, "server-allocated port reported: {st:?}");
+    assert_eq!(roundtrip(port, b"from-server").await, b"pc:from-server");
+    m.stop_tunnel("R");
+    sink.wait_tunnel("R", "stopped").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_port_in_use_is_a_clear_error() {
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let (m, sink, lib) = tunnel_env(vec![tunnel("B", TunnelKind::Local, port, 80)]).await;
+    m.start_tunnel(lib, "B", pw()).unwrap();
+    let st = sink.wait_tunnel("B", "error").await;
+    let msg = st.message.unwrap();
+    assert!(msg.contains("already in use") || msg.contains("permission denied"), "{msg}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_wrong_password_does_not_retry_forever() {
+    let (m, sink, lib) = tunnel_env(vec![tunnel("W", TunnelKind::Local, 0, 80)]).await;
+    m.start_tunnel(lib, "W", HashMap::from([("s1".into(), "nope".into())])).unwrap();
+    let st = sink.wait_tunnel("W", "error").await;
+    assert!(st.message.unwrap().contains("authentication failed"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(m.tunnel_statuses().is_empty());
+}
+
+// ---------------------------------------------------------------- key setup
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_key_installs_and_logs_in() {
+    let remote = tmpdir("remote-k");
+    let port = start_server_at(remote.clone()).await;
+    let sink = Arc::new(TransferSink::default());
+    let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-k").join("kh.json"))));
+
+    // 1. Generate a key with a passphrase and save it like the key generator does.
+    let key = hubterm_core::keys::generate("ed25519", "me@pc", Some("pp")).unwrap();
+    let key_path = tmpdir("keys").join("id_ed25519");
+    hubterm_core::keys::save(&key, &key_path, false).unwrap();
+
+    // 2. Key login fails before the key is installed.
+    let mut key_cfg = ssh_cfg(port);
+    key_cfg.id = "k".into();
+    key_cfg.auth = AuthMethod::Key;
+    key_cfg.key_path = Some(key_path.to_string_lossy().into_owned());
+    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port), key_cfg], tunnels: vec![] };
+    let id = m.open_ssh(lib.clone(), "k", HashMap::from([("k".into(), "pp".into())]), 80, 24).unwrap();
+    assert!(sink.inner.wait_for(&id, "public key rejected").await, "{}", sink.inner.text(&id));
+
+    // 3. Install through a password session (twice: second time is a no-op).
+    let pw_id = m.open_ssh(lib.clone(), "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
+    sink.wait_ready(&pw_id).await;
+    let r1 = m.install_public_key(&pw_id, &key.public_openssh).await.unwrap();
+    assert!(r1.starts_with("added to /.ssh/authorized_keys"), "{r1}");
+    let r2 = m.install_public_key(&pw_id, &key.public_openssh).await.unwrap();
+    assert!(r2.starts_with("already in"), "{r2}");
+    let auth = std::fs::read_to_string(remote.join(".ssh/authorized_keys")).unwrap();
+    assert_eq!(auth.lines().count(), 1);
+
+    // 4. Key login now works (passphrase-protected key).
+    let id = m.open_ssh(lib.clone(), "k", HashMap::from([("k".into(), "pp".into())]), 80, 24).unwrap();
+    sink.wait_ready(&id).await;
+    assert!(sink.inner.text(&id).contains("Auth: public key"));
+
+    // 5. Wrong passphrase gives a clear message.
+    let id = m.open_ssh(lib, "k", HashMap::from([("k".into(), "wrong".into())]), 80, 24).unwrap();
+    assert!(sink.inner.wait_for(&id, "could not load key").await, "{}", sink.inner.text(&id));
 }

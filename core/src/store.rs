@@ -46,6 +46,7 @@ pub struct Library {
     /// Explicit folder list so empty folders survive a restart.
     pub folders: Vec<String>,
     pub sessions: Vec<SessionConfig>,
+    pub tunnels: Vec<crate::tunnels::TunnelConfig>,
 }
 
 impl Library {

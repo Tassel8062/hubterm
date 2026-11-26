@@ -1,0 +1,211 @@
+//! SSH key generation, inspection/conversion, and installing a public key on a server.
+use anyhow::{anyhow, bail, Context, Result};
+use russh::keys::ssh_key::private::{KeypairData, RsaKeypair};
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::{decode_secret_key, Algorithm, EcdsaCurve, HashAlg, PrivateKey};
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::FileAttributes;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct KeyInfo {
+    /// OpenSSH private key (encrypted when a passphrase was given). Empty when only inspecting.
+    pub private_openssh: String,
+    /// "ssh-ed25519 AAAA… comment" — the line that goes in authorized_keys.
+    pub public_openssh: String,
+    /// "SHA256:…"
+    pub fingerprint: String,
+    /// e.g. "ED25519", "RSA 4096", "ECDSA P-256"
+    pub algorithm: String,
+    pub comment: String,
+    pub encrypted: bool,
+}
+
+pub const KINDS: &[&str] = &["ed25519", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384"];
+
+fn describe(key: &PrivateKey) -> String {
+    match key.algorithm() {
+        Algorithm::Ed25519 => "ED25519".into(),
+        Algorithm::Rsa { .. } => match key.key_data() {
+            KeypairData::Rsa(rsa) => format!("RSA {}", rsa.public().n().as_positive_bytes().map(|b| b.len() * 8).unwrap_or(0)),
+            _ => "RSA".into(),
+        },
+        Algorithm::Ecdsa { curve } => format!("ECDSA {}", curve.as_str().replace("nistp", "P-")),
+        other => other.as_str().to_string(),
+    }
+}
+
+fn info(key: &PrivateKey, private_openssh: String, encrypted: bool) -> Result<KeyInfo> {
+    Ok(KeyInfo {
+        private_openssh,
+        public_openssh: key.public_key().to_openssh()?,
+        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        algorithm: describe(key),
+        comment: key.comment().as_str_lossy().to_string(),
+        encrypted,
+    })
+}
+
+/// Generates a new key pair. `kind` is one of [`KINDS`].
+pub fn generate(kind: &str, comment: &str, passphrase: Option<&str>) -> Result<KeyInfo> {
+    let mut rng = rand::rng();
+    let mut key = match kind {
+        "ed25519" => PrivateKey::random(&mut rng, Algorithm::Ed25519)?,
+        "ecdsa-p256" => PrivateKey::random(&mut rng, Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 })?,
+        "ecdsa-p384" => PrivateKey::random(&mut rng, Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 })?,
+        "rsa-2048" | "rsa-3072" | "rsa-4096" => {
+            let bits: usize = kind[4..].parse()?;
+            PrivateKey::new(KeypairData::from(RsaKeypair::random(&mut rng, bits)?), comment)?
+        }
+        _ => bail!("unknown key type {kind}"),
+    };
+    key.set_comment(comment);
+    export(&key, passphrase)
+}
+
+fn export(key: &PrivateKey, passphrase: Option<&str>) -> Result<KeyInfo> {
+    let pass = passphrase.filter(|p| !p.is_empty());
+    let pem = match pass {
+        Some(p) => key.encrypt(&mut rand::rng(), p)?.to_openssh(LineEnding::LF)?,
+        None => key.to_openssh(LineEnding::LF)?,
+    };
+    info(key, pem.to_string(), pass.is_some())
+}
+
+/// Opens an existing private key (OpenSSH, PEM or PuTTY .ppk) and re-exports it as OpenSSH,
+/// optionally with a new passphrase. Use this to convert MobaXterm/PuTTY keys.
+pub fn load(path: &Path, passphrase: Option<&str>, new_passphrase: Option<&str>) -> Result<KeyInfo> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let key = decode_secret_key(&text, passphrase.filter(|p| !p.is_empty())).map_err(|e| {
+        let msg = e.to_string().to_lowercase();
+        if msg.contains("encrypted") || msg.contains("decrypt") || msg.contains("passphrase") || msg.contains("mac") || msg.contains("crypto") {
+            anyhow!("wrong or missing passphrase")
+        } else {
+            anyhow!("not a private key file I can read ({e})")
+        }
+    })?;
+    export(&key, new_passphrase)
+}
+
+/// Writes the private key and `<path>.pub`. Refuses to overwrite unless asked.
+pub fn save(info: &KeyInfo, path: &Path, overwrite: bool) -> Result<()> {
+    let pub_path = public_path(path);
+    if !overwrite && (path.exists() || pub_path.exists()) {
+        bail!("{} already exists", if path.exists() { path.display() } else { pub_path.display() });
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, info.private_openssh.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+    restrict_permissions(path);
+    std::fs::write(&pub_path, format!("{}\n", info.public_openssh)).with_context(|| format!("cannot write {}", pub_path.display()))?;
+    Ok(())
+}
+
+pub fn public_path(path: &Path) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".pub");
+    p.into()
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+/// Windows OpenSSH refuses keys other users can read; limit the file to the current user.
+#[cfg(windows)]
+fn restrict_permissions(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(user) = std::env::var("USERNAME") {
+        let _ = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:F"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+/// "type base64" — what identifies a key in authorized_keys, ignoring options and comment.
+fn key_id(line: &str) -> Option<String> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let i = parts.iter().position(|p| p.starts_with("ssh-") || p.starts_with("ecdsa-") || p.starts_with("sk-"))?;
+    Some(format!("{} {}", parts[i], parts.get(i + 1)?))
+}
+
+/// Appends `public_line` to ~/.ssh/authorized_keys on the server (creating it with safe permissions).
+/// Returns a short description of what happened.
+pub async fn install_public_key(sftp: &SftpSession, public_line: &str) -> Result<String> {
+    let public_line = public_line.trim();
+    let id = key_id(public_line).ok_or_else(|| anyhow!("that doesn't look like an SSH public key"))?;
+    let home = sftp.canonicalize(".").await?;
+    let dir = crate::sftp::join(&home, ".ssh");
+    let file = crate::sftp::join(&dir, "authorized_keys");
+
+    if !sftp.try_exists(dir.as_str()).await.unwrap_or(false) {
+        sftp.create_dir(dir.as_str()).await.with_context(|| format!("cannot create {dir}"))?;
+    }
+    let _ = sftp.set_metadata(dir.as_str(), FileAttributes { permissions: Some(0o700), ..FileAttributes::empty() }).await;
+
+    let existing = if sftp.try_exists(file.as_str()).await.unwrap_or(false) {
+        String::from_utf8_lossy(&sftp.read(file.as_str()).await.with_context(|| format!("cannot read {file}"))?).into_owned()
+    } else {
+        String::new()
+    };
+    if existing.lines().any(|l| key_id(l).as_deref() == Some(id.as_str())) {
+        return Ok(format!("already in {file}"));
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(public_line);
+    updated.push('\n');
+    sftp.write(file.as_str(), updated.as_bytes()).await.with_context(|| format!("cannot write {file}"))?;
+    let _ = sftp.set_metadata(file.as_str(), FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() }).await;
+    Ok(format!("added to {file}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_all_kinds_and_reload() {
+        let dir = std::env::temp_dir().join(format!("hubterm-keys-{}", uuid::Uuid::new_v4()));
+        for kind in ["ed25519", "ecdsa-p256", "rsa-2048"] {
+            let k = generate(kind, "me@pc", Some("pw")).unwrap();
+            assert!(k.encrypted);
+            assert!(k.private_openssh.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+            assert!(k.public_openssh.ends_with(" me@pc"), "{}", k.public_openssh);
+            assert!(k.fingerprint.starts_with("SHA256:"));
+            let path = dir.join(format!("id_{kind}"));
+            save(&k, &path, false).unwrap();
+            assert!(save(&k, &path, false).is_err(), "no silent overwrite");
+            assert!(public_path(&path).exists());
+            // wrong passphrase is reported as such
+            let err = load(&path, Some("nope"), None).unwrap_err().to_string();
+            assert!(err.contains("passphrase"), "{kind}: {err}");
+            // right passphrase gives the same key; re-export without passphrase
+            let again = load(&path, Some("pw"), None).unwrap();
+            assert_eq!(again.fingerprint, k.fingerprint);
+            assert!(!again.encrypted);
+            // and the result can be used by the SSH login code
+            decode_secret_key(&again.private_openssh, None).unwrap();
+        }
+        assert_eq!(generate("ed25519", "x", None).unwrap().algorithm, "ED25519");
+        assert_eq!(generate("rsa-2048", "x", None).unwrap().algorithm, "RSA 2048");
+        assert_eq!(generate("ecdsa-p256", "x", None).unwrap().algorithm, "ECDSA P-256");
+    }
+
+    #[test]
+    fn authorized_keys_matching() {
+        assert_eq!(key_id("ssh-ed25519 AAAA me").as_deref(), Some("ssh-ed25519 AAAA"));
+        assert_eq!(key_id("from=\"10.0.0.1\" ssh-rsa BBBB other").as_deref(), Some("ssh-rsa BBBB"));
+        assert_eq!(key_id("# comment"), None);
+    }
+}

@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use hubterm_core::{KnownHosts, Library, Manager, RemoteEntry, ShellInfo, Sink, TransferEvent};
+use hubterm_core::keys::{self, KeyInfo};
+use hubterm_core::{KnownHosts, Library, Manager, RemoteEntry, ShellInfo, Sink, TransferEvent, TunnelStatus};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +33,9 @@ impl Sink for TauriSink {
     }
     fn transfer(&self, ev: &TransferEvent) {
         let _ = self.0.emit("sftp-transfer", ev.clone());
+    }
+    fn tunnel(&self, st: &TunnelStatus) {
+        let _ = self.0.emit("tunnel-status", st.clone());
     }
 }
 
@@ -173,6 +177,59 @@ fn reveal_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// --------------------------------------------------------------- tunnels
+
+#[tauri::command]
+fn tunnel_start(state: State<AppState>, tunnel_id: String, secrets: HashMap<String, String>) -> Result<(), String> {
+    let library = state.library.lock().unwrap().clone();
+    state.manager.start_tunnel(library, &tunnel_id, secrets).map_err(err)
+}
+
+#[tauri::command]
+fn tunnel_stop(state: State<AppState>, tunnel_id: String) {
+    state.manager.stop_tunnel(&tunnel_id);
+}
+
+#[tauri::command]
+fn tunnel_statuses(state: State<AppState>) -> Vec<TunnelStatus> {
+    state.manager.tunnel_statuses()
+}
+
+// ------------------------------------------------------------------ keys
+
+#[tauri::command]
+async fn key_generate(kind: String, comment: String, passphrase: Option<String>) -> Result<KeyInfo, String> {
+    // RSA 4096 can take a few seconds; keep it off the UI thread.
+    tauri::async_runtime::spawn_blocking(move || keys::generate(&kind, &comment, passphrase.as_deref()))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+fn key_load(path: String, passphrase: Option<String>, new_passphrase: Option<String>) -> Result<KeyInfo, String> {
+    keys::load(std::path::Path::new(&path), passphrase.as_deref(), new_passphrase.as_deref()).map_err(err)
+}
+
+#[tauri::command]
+fn key_save(info: KeyInfo, path: String, overwrite: bool) -> Result<(), String> {
+    keys::save(&info, std::path::Path::new(&path), overwrite).map_err(err)
+}
+
+#[tauri::command]
+async fn key_install(state: State<'_, AppState>, id: String, public_line: String) -> Result<String, String> {
+    state.manager.install_public_key(&id, &public_line).await.map_err(err)
+}
+
+/// Default folder for keys (%USERPROFILE%\.ssh) and a default comment (user@computer).
+#[tauri::command]
+fn key_defaults(app: AppHandle) -> (String, String) {
+    let dir = app.path().home_dir().map(|h| h.join(".ssh")).unwrap_or_default();
+    let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "me".into());
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "pc".into());
+    (dir.to_string_lossy().into_owned(), format!("{user}@{}", host.to_lowercase()))
+}
+
 #[tauri::command]
 fn forget_host(state: State<AppState>, host: String, port: u16) {
     state.manager.known_hosts().forget(&host, port);
@@ -210,7 +267,15 @@ pub fn run() {
             sftp_download,
             sftp_upload,
             cancel_transfer,
-            reveal_path
+            reveal_path,
+            tunnel_start,
+            tunnel_stop,
+            tunnel_statuses,
+            key_generate,
+            key_load,
+            key_save,
+            key_install,
+            key_defaults
         ])
         .run(tauri::generate_context!())
         .expect("error while running HubTerm");

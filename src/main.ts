@@ -10,6 +10,8 @@ import "./style.css";
 import { $, askConfirm, askText, contextMenu, el, errText, field, inp, modal, sel, toast } from "./ui";
 import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
+import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
+import { KeysView } from "./keys";
 
 // ------------------------------------------------------------------ types
 
@@ -30,6 +32,7 @@ interface SessionConfig {
 interface Library {
   folders: string[];
   sessions: SessionConfig[];
+  tunnels: TunnelConfig[];
 }
 interface ShellInfo {
   id: string;
@@ -63,11 +66,12 @@ interface Tab {
   dir: "row" | "column";
   view: HTMLElement;
   editor?: EditorDoc;
+  tool?: "tunnels" | "keys";
 }
 
 // ------------------------------------------------------------------ state
 
-let library: Library = { folders: [], sessions: [] };
+let library: Library = { folders: [], sessions: [], tunnels: [] };
 let shells: ShellInfo[] = [];
 const tabs: Tab[] = [];
 let activeTab: Tab | null = null;
@@ -81,6 +85,8 @@ const collapsed = new Set<string>(JSON.parse(localStorage.getItem("collapsed") ?
 let sidebarMode: "sessions" | "sftp" = "sessions";
 
 const sftp = new SftpPanel($("#sftp"), { openEditor: (id, path) => void openEditor(id, path) });
+let tunnelsView: TunnelsView | null = null;
+const pendingTunnelStatus: TunnelStatus[] = [];
 
 // ---------------------------------------------------------------- helpers
 
@@ -297,11 +303,12 @@ function activate(tab: Tab) {
   activeTab = tab;
   for (const t of tabs) {
     t.view.classList.toggle("active", t === tab);
-    if (!t.editor) t.view.style.flexDirection = t.dir;
+    if (!t.editor && !t.tool) t.view.style.flexDirection = t.dir;
   }
   renderTabs();
   $("#empty").style.display = tabs.length ? "none" : "flex";
   requestAnimationFrame(() => {
+    if (tab.tool) return;
     if (tab.editor) {
       tab.editor.editor.focus();
       syncSftp();
@@ -326,6 +333,7 @@ async function closeTab(tab: Tab) {
     p.term.dispose();
   }
   tab.editor?.editor.destroy();
+  if (tab.tool === "tunnels") tunnelsView = null;
   tab.view.remove();
   const i = tabs.indexOf(tab);
   if (i < 0) return;
@@ -342,6 +350,8 @@ async function closeTab(tab: Tab) {
 }
 
 function tabTitle(t: Tab): string {
+  if (t.tool === "tunnels") return "Tunnels";
+  if (t.tool === "keys") return "SSH keys";
   if (t.editor) return (t.editor.editor.isDirty() ? "● " : "") + t.editor.path.split("/").pop();
   if (!t.panes.length) return "…";
   const titles = t.panes.map((p) => p.title);
@@ -355,7 +365,7 @@ function renderTabs() {
   for (const t of tabs) {
     const tabEl = el("div", "tab" + (t === activeTab ? " active" : "") + (t.editor ? " editor" : ""));
     const dead = !t.editor && t.panes.length > 0 && t.panes.every((p) => !p.alive);
-    const icon = t.editor ? "✎" : t.panes.some((p) => p.cfgId) ? "🖧" : "▸";
+    const icon = t.tool === "tunnels" ? "⇄" : t.tool === "keys" ? "🔑" : t.editor ? "✎" : t.panes.some((p) => p.cfgId) ? "🖧" : "▸";
     const label = el("span", dead ? "dead" : "", `${icon} ${tabTitle(t)}`);
     const x = el("span", "x", "✕");
     x.title = "Close tab (Ctrl+Shift+W)";
@@ -443,6 +453,55 @@ async function saveEditor(tab: Tab) {
   d.saving = false;
 }
 
+// ------------------------------------------------------------- tool tabs
+
+function openTool(kind: "tunnels" | "keys") {
+  const existing = tabs.find((t) => t.tool === kind);
+  if (existing) return activate(existing);
+  const tab = newTab();
+  tab.tool = kind;
+  tab.view.classList.add("tool-view");
+  const inner = el("div", "tool-inner");
+  tab.view.appendChild(inner);
+  if (kind === "tunnels") {
+    tunnelsView = new TunnelsView(inner, {
+      tunnels: () => library.tunnels,
+      sessions: () => library.sessions,
+      save: saveLibrary,
+      secretsFor: (sessionId) => {
+        const cfg = library.sessions.find((s) => s.id === sessionId);
+        if (!cfg) return Promise.resolve(undefined);
+        const open = allPanes().find((p) => p.cfgId === cfg.id && Object.keys(p.secrets).length);
+        return open ? Promise.resolve(open.secrets) : askSecrets(chainFor(cfg));
+      },
+      onRunningCountChange: setTunnelBadge,
+    });
+    for (const st of pendingTunnelStatus.splice(0)) tunnelsView.onStatus(st);
+  } else {
+    new KeysView(inner, {
+      openSessions: () =>
+        allPanes()
+          .filter((p) => p.alive && p.ready && p.cfgId)
+          .map((p) => ({ backendId: p.backendId, label: sessionLabel(p.cfgId), cfgId: p.cfgId })),
+      savedSessions: () => library.sessions.filter((s) => s.kind === "ssh"),
+      useKeyForSession: async (sessionId, keyPath) => {
+        const s = library.sessions.find((x) => x.id === sessionId);
+        if (!s) return;
+        s.auth = "key";
+        s.key_path = keyPath;
+        await saveLibrary();
+      },
+    });
+  }
+  activate(tab);
+}
+
+const runningTunnels = new Set<string>();
+function setTunnelBadge(n: number) {
+  $("#btn-tunnels").textContent = n ? `⇄ Tunnels · ${n}` : "⇄ Tunnels";
+  $("#btn-tunnels").classList.toggle("on", n > 0);
+}
+
 // --------------------------------------------------------- opening sessions
 
 const INITIAL = { cols: 120, rows: 30 }; // corrected by FitAddon right after the pane is laid out
@@ -517,7 +576,7 @@ async function reconnect(pane: Pane) {
 async function splitActive() {
   const tab = activeTab;
   const pane = focusedPane;
-  if (!tab || tab.editor || !pane) return toast("Focus a terminal to split it");
+  if (!tab || tab.editor || tab.tool || !pane) return toast("Focus a terminal to split it");
   const cfg = library.sessions.find((s) => s.id === pane.cfgId);
   if (cfg) await openSession(cfg, tab, pane.secrets);
   else await openLocal(null, tab);
@@ -577,7 +636,15 @@ function renderTree() {
 function sessionMenu(e: MouseEvent, s: SessionConfig) {
   contextMenu(e, [
     { label: "Connect", run: () => void openSession(s) },
-    { label: "Connect in split", disabled: !activeTab || !!activeTab.editor, run: () => void openSession(s, activeTab ?? undefined) },
+    { label: "Connect in split", disabled: !activeTab || !!activeTab.editor || !!activeTab.tool, run: () => void openSession(s, activeTab ?? undefined) },
+    {
+      label: "New tunnel through this server…",
+      disabled: s.kind !== "ssh",
+      run: () => {
+        openTool("tunnels");
+        tunnelsView?.edit(null, { session_id: s.id });
+      },
+    },
     "-",
     { label: "Edit…", run: () => editSession(s) },
     {
@@ -593,6 +660,9 @@ function sessionMenu(e: MouseEvent, s: SessionConfig) {
       danger: true,
       run: async () => {
         if (!(await askConfirm("Delete session", `Delete saved session “${s.name}”?`, "Delete"))) return;
+        const used = library.tunnels.filter((t) => t.session_id === s.id);
+        if (used.length && !(await askConfirm("Session is used by tunnels", `${used.length} tunnel(s) go through “${s.name}”. They will be deleted too.`, "Delete all"))) return;
+        library.tunnels = library.tunnels.filter((t) => t.session_id !== s.id);
         library.sessions = library.sessions.filter((x) => x.id !== s.id);
         for (const o of library.sessions) if (o.jump_host_id === s.id) o.jump_host_id = null;
         void saveLibrary();
@@ -804,6 +874,7 @@ async function setupDragDrop() {
 async function boot() {
   try {
     library = await invoke<Library>("library_get");
+    library.tunnels ??= [];
     shells = await invoke<ShellInfo[]>("shells_list");
   } catch (e) {
     toast("Backend not reachable: " + errText(e), "error");
@@ -860,6 +931,19 @@ async function boot() {
     if (focusedPane === pane) syncSftp();
   });
   await listen<TransferEvent>("sftp-transfer", (ev) => sftp.onTransfer(ev.payload));
+  await listen<TunnelStatus>("tunnel-status", (ev) => {
+    const st = ev.payload;
+    if (st.state === "running" || st.state === "reconnecting" || st.state === "starting") runningTunnels.add(st.id);
+    else runningTunnels.delete(st.id);
+    setTunnelBadge(runningTunnels.size);
+    if (tunnelsView) tunnelsView.onStatus(st);
+    else {
+      pendingTunnelStatus.push(st);
+      if (st.state === "error") toast(`Tunnel failed: ${st.message}`, "error");
+    }
+  });
+  $("#btn-tunnels").addEventListener("click", () => openTool("tunnels"));
+  $("#btn-keys").addEventListener("click", () => openTool("keys"));
 
   $("#btn-new").addEventListener("click", () => editSession(null));
   $("#btn-local").addEventListener("click", () => void openLocal(shellSelect.value || null));

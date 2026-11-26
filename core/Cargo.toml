@@ -1,6 +1,6 @@
 [package]
 name = "hubterm-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,7 @@ uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 russh-sftp = "4"
 futures = "0.3"
+rand = "0.10"
 
 [dev-dependencies]
 russh-sftp = "4"
