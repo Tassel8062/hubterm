@@ -1,9 +1,9 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-This is **milestone 1**: tabbed/split terminals, local shells, and a saved-session manager with SSH.
+Current version: **0.2.0** — terminals, SSH session manager, and SFTP file browser with a built-in editor.
 
-## What works in this milestone
+## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
 - Local shells auto-detected: PowerShell 7, Windows PowerShell, cmd, WSL, Git Bash (real ConPTY)
 - Session tree with folders, open-session indicators, context menu (connect / edit / duplicate / delete)
@@ -13,9 +13,15 @@ This is **milestone 1**: tabbed/split terminals, local shells, and a saved-sessi
 - Quick-connect bar (`user@host[:port]`), multi-exec (keystrokes to all open terminals)
 - Output highlighting for errors / warnings / successes (toggle in toolbar)
 - Passwords and passphrases are asked per connection and never written to disk
+- **SFTP sidebar** (v0.2): opens automatically after an SSH login, on the same connection (no second login)
+  - browse, hidden-files toggle, editable path bar, keyboard (Enter, Backspace, F2, F5, Delete, Ctrl+A)
+  - drag files/folders from Windows Explorer onto it to upload (drop on a folder row to upload into it)
+  - download / download-to (folders too), progress bars, cancel, “Show in folder”; never overwrites local files
+  - rename, new folder, delete (recursive, with confirmation), copy path
+- **Remote file editor** (v0.2): double-click a text file to edit it in a tab with syntax highlighting; Ctrl+S saves
 
 ## Not built yet (buttons are greyed out or absent)
-SFTP sidebar + remote editor, tunnel manager, key generator, macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
+Dragging files *out* to Explorer (use Download), tunnel manager, key generator, macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
 bundled Unix toolset, master-password credential vault, text/folder diff, network utilities.
 
 ## Build on Windows

@@ -1,0 +1,175 @@
+// Small shared UI helpers: toasts, modals, prompts, context menus.
+
+export const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
+
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+export function toast(msg: string, kind: "info" | "error" = "info") {
+  const t = el("div", "toast" + (kind === "error" ? " error" : ""), msg);
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), kind === "error" ? 6000 : 3500);
+}
+
+export function errText(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
+}
+
+export function humanSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+/**
+ * Shows a modal dialog. `onOk` returns true to close. `onCancel` runs when dismissed without OK.
+ */
+export function modal(title: string, body: HTMLElement, onOk: () => boolean | Promise<boolean>, okLabel = "Save", onCancel?: () => void): void {
+  const back = el("div", "backdrop");
+  const box = el("div", "modal");
+  const actions = el("div", "actions");
+  const cancel = el("button", "", "Cancel");
+  const ok = el("button", "primary", okLabel);
+  actions.append(cancel, ok);
+  box.append(el("h3", "", title), body, actions);
+  back.appendChild(box);
+  $("#modal-root").appendChild(back);
+  let finished = false;
+  const close = (viaOk: boolean) => {
+    if (finished) return;
+    finished = true;
+    back.remove();
+    if (!viaOk) onCancel?.();
+  };
+  cancel.addEventListener("click", () => close(false));
+  back.addEventListener("mousedown", (e) => e.target === back && close(false));
+  const submit = async () => {
+    if (await onOk()) close(true);
+  };
+  ok.addEventListener("click", submit);
+  box.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") close(false);
+    if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "TEXTAREA") {
+      e.preventDefault();
+      void submit();
+    }
+  });
+  const first = box.querySelector("input,select") as HTMLInputElement | null;
+  if (first) {
+    first.focus();
+    if (first.select) first.select();
+  } else ok.focus();
+}
+
+export function field(label: string, input: HTMLElement): HTMLElement {
+  const row = el("div", "row");
+  row.append(el("label", "", label), input);
+  return row;
+}
+
+export function inp(value = "", type = "text", ph = ""): HTMLInputElement {
+  const i = document.createElement("input");
+  i.type = type;
+  i.value = value;
+  i.placeholder = ph;
+  i.spellcheck = false;
+  return i;
+}
+
+export function sel(options: [string, string][], value: string): HTMLSelectElement {
+  const s = document.createElement("select");
+  for (const [v, l] of options) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = l;
+    s.appendChild(o);
+  }
+  s.value = value;
+  return s;
+}
+
+/** In-app replacement for window.prompt (which WebView2 may not show). */
+export function askText(title: string, label: string, initial = ""): Promise<string | null> {
+  return new Promise((resolve) => {
+    const i = inp(initial);
+    const body = el("div");
+    body.appendChild(field(label, i));
+    modal(
+      title,
+      body,
+      () => {
+        resolve(i.value);
+        return true;
+      },
+      "OK",
+      () => resolve(null),
+    );
+  });
+}
+
+/** In-app replacement for window.confirm. */
+export function askConfirm(title: string, message: string, okLabel = "OK"): Promise<boolean> {
+  return new Promise((resolve) => {
+    const body = el("div", "confirm-text", message);
+    modal(
+      title,
+      body,
+      () => {
+        resolve(true);
+        return true;
+      },
+      okLabel,
+      () => resolve(false),
+    );
+  });
+}
+
+export interface MenuItem {
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  run: () => void;
+}
+
+export function contextMenu(e: MouseEvent, items: (MenuItem | "-")[]) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.querySelectorAll(".ctx").forEach((n) => n.remove());
+  const m = el("div", "ctx");
+  for (const it of items) {
+    if (it === "-") {
+      m.appendChild(el("hr"));
+      continue;
+    }
+    const d = el("div", (it.danger ? "danger" : "") + (it.disabled ? " disabled" : ""), it.label);
+    if (!it.disabled)
+      d.addEventListener("click", () => {
+        m.remove();
+        it.run();
+      });
+    m.appendChild(d);
+  }
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(e.clientX, window.innerWidth - r.width - 6) + "px";
+  m.style.top = Math.min(e.clientY, window.innerHeight - r.height - 6) + "px";
+  const close = () => {
+    m.remove();
+    window.removeEventListener("mousedown", onDown, true);
+  };
+  const onDown = (ev: MouseEvent) => {
+    if (!m.contains(ev.target as Node)) close();
+  };
+  setTimeout(() => window.addEventListener("mousedown", onDown, true), 0);
+}

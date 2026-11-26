@@ -1,3 +1,4 @@
+use crate::sftp::{self, Progress, RemoteEntry, TransferEvent};
 use crate::shells::{self, ShellInfo};
 use crate::store::{AuthMethod, HostKeyCheck, KnownHosts, Library, SessionConfig, SessionKind};
 use anyhow::{anyhow, bail, Context, Result};
@@ -5,8 +6,11 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
+use russh_sftp::client::SftpSession;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -14,6 +18,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 pub trait Sink: Send + Sync + 'static {
     fn data(&self, id: &str, bytes: &[u8]);
     fn closed(&self, id: &str, reason: Option<String>);
+    /// An SSH session finished logging in and its shell is running.
+    fn ready(&self, _id: &str) {}
+    /// Progress of an SFTP upload or download.
+    fn transfer(&self, _ev: &TransferEvent) {}
 }
 
 enum Cmd {
@@ -28,20 +36,33 @@ struct LocalEntry {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// State of a live SSH session that other features (SFTP) can borrow.
+#[derive(Default)]
+struct SshShared {
+    handle: Mutex<Option<Arc<Connected>>>,
+    sftp: tokio::sync::Mutex<Option<Arc<SftpSession>>>,
+}
+
 enum Entry {
     Local(LocalEntry),
-    Ssh(UnboundedSender<Cmd>),
+    Ssh(UnboundedSender<Cmd>, Arc<SshShared>),
 }
 
 pub struct Manager {
     sink: Arc<dyn Sink>,
     sessions: Mutex<HashMap<String, Entry>>,
     known_hosts: Arc<KnownHosts>,
+    transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Manager {
     pub fn new(sink: Arc<dyn Sink>, known_hosts: Arc<KnownHosts>) -> Arc<Self> {
-        Arc::new(Manager { sink, sessions: Mutex::new(HashMap::new()), known_hosts })
+        Arc::new(Manager {
+            sink,
+            sessions: Mutex::new(HashMap::new()),
+            known_hosts,
+            transfers: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn known_hosts(&self) -> &Arc<KnownHosts> {
@@ -114,12 +135,17 @@ impl Manager {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = unbounded_channel();
-        self.sessions.lock().unwrap().insert(id.clone(), Entry::Ssh(tx));
+        let shared = Arc::new(SshShared::default());
+        self.sessions.lock().unwrap().insert(id.clone(), Entry::Ssh(tx, shared.clone()));
 
         let this = self.clone();
         let sid = id.clone();
         tokio::spawn(async move {
-            let result = this.run_ssh(&sid, library, cfg, secrets, cols, rows, rx).await;
+            let result = this.run_ssh(&sid, library, cfg, secrets, cols, rows, rx, &shared).await;
+            *shared.handle.lock().unwrap() = None;
+            if let Some(sftp) = shared.sftp.lock().await.take() {
+                let _ = sftp.close().await;
+            }
             let reason = match result {
                 Ok(()) => None,
                 Err(e) => {
@@ -147,10 +173,11 @@ impl Manager {
         cols: u16,
         rows: u16,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+        shared: &SshShared,
     ) -> Result<()> {
         self.say(id, &format!("\x1b[90mConnecting to {}@{}:{} …\x1b[0m", cfg.username, cfg.host, cfg.port));
         let mut notes = Vec::new();
-        let handle = connect_chain(&library, &cfg, &secrets, &self.known_hosts, &mut notes, 0).await?;
+        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.known_hosts, &mut notes, 0).await?);
         for n in &notes {
             self.say(id, &format!("\x1b[33m{n}\x1b[0m"));
         }
@@ -162,6 +189,8 @@ impl Manager {
         for line in session_card(&library, &cfg) {
             self.say(id, &line);
         }
+        *shared.handle.lock().unwrap() = Some(handle.clone());
+        self.sink.ready(id);
         if let Some(cmd) = cfg.startup_command.as_deref().filter(|c| !c.trim().is_empty()) {
             channel.data(format!("{cmd}\n").as_bytes()).await?;
         }
@@ -196,7 +225,7 @@ impl Manager {
                 l.writer.write_all(data)?;
                 l.writer.flush()?;
             }
-            Some(Entry::Ssh(tx)) => {
+            Some(Entry::Ssh(tx, _)) => {
                 let _ = tx.send(Cmd::Input(data.to_vec()));
             }
             None => {}
@@ -210,7 +239,7 @@ impl Manager {
             Some(Entry::Local(l)) => {
                 l.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
             }
-            Some(Entry::Ssh(tx)) => {
+            Some(Entry::Ssh(tx, _)) => {
                 let _ = tx.send(Cmd::Resize(cols, rows));
             }
             None => {}
@@ -224,11 +253,128 @@ impl Manager {
             Some(Entry::Local(mut l)) => {
                 let _ = l.child.kill();
             }
-            Some(Entry::Ssh(tx)) => {
+            Some(Entry::Ssh(tx, _)) => {
                 let _ = tx.send(Cmd::Close);
             }
             None => {}
         }
+    }
+
+    // ----------------------------------------------------------------- sftp
+
+    /// Returns the SFTP session for an SSH terminal, opening it on first use.
+    async fn sftp(&self, id: &str) -> Result<Arc<SftpSession>> {
+        let shared = match self.sessions.lock().unwrap().get(id) {
+            Some(Entry::Ssh(_, shared)) => shared.clone(),
+            _ => bail!("not an open SSH session"),
+        };
+        let mut slot = shared.sftp.lock().await;
+        if let Some(s) = slot.as_ref() {
+            return Ok(s.clone());
+        }
+        let handle = shared.handle.lock().unwrap().clone().ok_or_else(|| anyhow!("still connecting"))?;
+        let channel = handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        let session = SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| anyhow!("SFTP is not available on this server ({e})"))?;
+        let session = Arc::new(session);
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    pub async fn sftp_home(&self, id: &str) -> Result<String> {
+        sftp::home(&*self.sftp(id).await?).await
+    }
+    pub async fn sftp_list(&self, id: &str, dir: &str) -> Result<Vec<RemoteEntry>> {
+        sftp::list(&*self.sftp(id).await?, dir).await
+    }
+    pub async fn sftp_read(&self, id: &str, path: &str) -> Result<String> {
+        sftp::read_for_edit(&*self.sftp(id).await?, path).await
+    }
+    pub async fn sftp_write(&self, id: &str, path: &str, data: &[u8]) -> Result<()> {
+        sftp::write(&*self.sftp(id).await?, path, data).await
+    }
+    pub async fn sftp_mkdir(&self, id: &str, path: &str) -> Result<()> {
+        sftp::mkdir(&*self.sftp(id).await?, path).await
+    }
+    pub async fn sftp_rename(&self, id: &str, from: &str, to: &str) -> Result<()> {
+        sftp::rename(&*self.sftp(id).await?, from, to).await
+    }
+    pub async fn sftp_remove(&self, id: &str, path: &str) -> Result<()> {
+        sftp::remove(&*self.sftp(id).await?, path).await
+    }
+
+    fn new_transfer(&self) -> (String, Arc<AtomicBool>) {
+        let tid = uuid::Uuid::new_v4().to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.transfers.lock().unwrap().insert(tid.clone(), flag.clone());
+        (tid, flag)
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: &str) {
+        if let Some(flag) = self.transfers.lock().unwrap().get(transfer_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts downloading each remote path into `local_dir`, one after another.
+    /// Returns transfer ids at once; progress arrives through `Sink::transfer`.
+    pub async fn sftp_download(self: &Arc<Self>, id: &str, remote_paths: Vec<String>, local_dir: PathBuf) -> Result<Vec<String>> {
+        let session = self.sftp(id).await?;
+        let jobs: Vec<_> = remote_paths.into_iter().map(|p| (self.new_transfer(), p)).collect();
+        let ids = jobs.iter().map(|((t, _), _)| t.clone()).collect();
+        let this = self.clone();
+        tokio::spawn(async move {
+            let sink = this.sink.clone();
+            let emit = move |ev: &TransferEvent| sink.transfer(ev);
+            for ((tid, cancel), remote) in jobs {
+                let ev = TransferEvent {
+                    transfer_id: tid.clone(),
+                    direction: "download",
+                    name: remote.trim_end_matches('/').rsplit('/').next().unwrap_or("").into(),
+                    local_path: local_dir.to_string_lossy().into_owned(),
+                    done_bytes: 0,
+                    total_bytes: 0,
+                    finished: false,
+                    error: None,
+                };
+                let mut progress = Progress::new(ev, cancel, &emit);
+                let result = sftp::download(&session, &remote, &local_dir, &mut progress).await.map(|_| ());
+                progress.finish(&result);
+                this.transfers.lock().unwrap().remove(&tid);
+            }
+        });
+        Ok(ids)
+    }
+
+    /// Starts uploading each local file or folder into `remote_dir`, one after another.
+    pub async fn sftp_upload(self: &Arc<Self>, id: &str, local_paths: Vec<PathBuf>, remote_dir: String) -> Result<Vec<String>> {
+        let session = self.sftp(id).await?;
+        let jobs: Vec<_> = local_paths.into_iter().map(|p| (self.new_transfer(), p)).collect();
+        let ids = jobs.iter().map(|((t, _), _)| t.clone()).collect();
+        let this = self.clone();
+        tokio::spawn(async move {
+            let sink = this.sink.clone();
+            let emit = move |ev: &TransferEvent| sink.transfer(ev);
+            for ((tid, cancel), local) in jobs {
+                let ev = TransferEvent {
+                    transfer_id: tid.clone(),
+                    direction: "upload",
+                    name: local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    local_path: local.to_string_lossy().into_owned(),
+                    done_bytes: 0,
+                    total_bytes: 0,
+                    finished: false,
+                    error: None,
+                };
+                let mut progress = Progress::new(ev, cancel, &emit);
+                let result = sftp::upload(&session, &local, &remote_dir, &mut progress).await.map(|_| ());
+                progress.finish(&result);
+                this.transfers.lock().unwrap().remove(&tid);
+            }
+        });
+        Ok(ids)
     }
 }
 
@@ -243,7 +389,7 @@ fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
         ("Host".to_string(), format!("{}@{}:{}", cfg.username, cfg.host, cfg.port)),
         ("Auth".to_string(), match cfg.auth { AuthMethod::Password => "password".into(), AuthMethod::Key => "public key".into() }),
         ("Jump host".to_string(), jump),
-        ("SFTP browser".to_string(), "not available yet".to_string()),
+        ("SFTP browser".to_string(), "enabled (left sidebar)".to_string()),
         ("X11-forwarding".to_string(), "off".to_string()),
     ];
     let width = rows.iter().map(|(k, v)| k.chars().count() + v.chars().count() + 4).max().unwrap_or(30).max(38);

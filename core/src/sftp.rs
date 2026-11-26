@@ -1,0 +1,372 @@
+//! SFTP operations over an existing SSH connection.
+use anyhow::{anyhow, bail, Context, Result};
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::FileType;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Largest file the built-in editor will open.
+pub const MAX_EDIT_BYTES: u64 = 5 * 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub mtime: Option<u32>,
+    /// e.g. "rwxr-xr-x"
+    pub perms: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct TransferEvent {
+    pub transfer_id: String,
+    /// "upload" | "download"
+    pub direction: &'static str,
+    /// Name of the item being transferred (top-level file or folder).
+    pub name: String,
+    /// Local file or folder (destination for downloads, source for uploads).
+    pub local_path: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+pub fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+pub fn parent(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => trimmed[..i].into(),
+    }
+}
+
+fn basename(path: &str) -> String {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
+}
+
+fn perms_string(mode: Option<u32>) -> String {
+    let Some(m) = mode else { return String::new() };
+    let bits = [(0o400, 'r'), (0o200, 'w'), (0o100, 'x'), (0o040, 'r'), (0o020, 'w'), (0o010, 'x'), (0o004, 'r'), (0o002, 'w'), (0o001, 'x')];
+    bits.iter().map(|(b, c)| if m & b != 0 { *c } else { '-' }).collect()
+}
+
+/// A remote file name is only used locally if it can't escape the target folder.
+fn safe_local_name(name: &str) -> Result<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        bail!("refusing unsafe remote file name {name:?}");
+    }
+    // Characters Windows doesn't allow in file names.
+    let cleaned: String = name
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        bail!("refusing unsafe remote file name {name:?}");
+    }
+    Ok(cleaned)
+}
+
+pub async fn home(sftp: &SftpSession) -> Result<String> {
+    Ok(sftp.canonicalize(".").await?)
+}
+
+pub async fn list(sftp: &SftpSession, dir: &str) -> Result<Vec<RemoteEntry>> {
+    let mut out = Vec::new();
+    for entry in sftp.read_dir(dir).await.with_context(|| format!("cannot open {dir}"))? {
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let path = join(dir, &name);
+        let meta = entry.metadata();
+        let is_link = entry.file_type() == FileType::Symlink;
+        let mut is_dir = entry.file_type() == FileType::Dir;
+        let mut size = meta.size.unwrap_or(0);
+        if is_link {
+            // Follow the link to see whether it points at a folder.
+            if let Ok(target) = sftp.metadata(path.as_str()).await {
+                is_dir = target.is_dir();
+                size = target.size.unwrap_or(size);
+            }
+        }
+        out.push(RemoteEntry { name, path, is_dir, is_link, size, mtime: meta.mtime, perms: perms_string(meta.permissions) });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+pub async fn read_for_edit(sftp: &SftpSession, path: &str) -> Result<String> {
+    let meta = sftp.metadata(path).await.with_context(|| format!("cannot open {path}"))?;
+    if meta.is_dir() {
+        bail!("{path} is a folder");
+    }
+    if meta.size.unwrap_or(0) > MAX_EDIT_BYTES {
+        bail!("file is larger than {} MB — download it instead", MAX_EDIT_BYTES / 1024 / 1024);
+    }
+    let bytes = sftp.read(path).await.with_context(|| format!("cannot read {path}"))?;
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        bail!("this looks like a binary file — download it instead");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow!("file isn't UTF-8 text, so editing could corrupt it — download it instead"))
+}
+
+pub async fn write(sftp: &SftpSession, path: &str, data: &[u8]) -> Result<()> {
+    sftp.write(path, data).await.with_context(|| format!("cannot save {path}"))
+}
+
+pub async fn mkdir(sftp: &SftpSession, path: &str) -> Result<()> {
+    sftp.create_dir(path).await.with_context(|| format!("cannot create folder {path}"))
+}
+
+pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<()> {
+    sftp.rename(from, to).await.with_context(|| format!("cannot rename {from}"))
+}
+
+/// Deletes a file, or a folder and everything in it.
+pub fn remove<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let p = path.trim_end_matches('/');
+        if p.is_empty() || p == "/" {
+            bail!("refusing to delete /");
+        }
+        let meta = sftp.symlink_metadata(path).await.with_context(|| format!("cannot find {path}"))?;
+        if meta.is_dir() {
+            for entry in list(sftp, path).await? {
+                if entry.is_link {
+                    sftp.remove_file(entry.path.as_str()).await?; // remove the link, never follow it
+                } else {
+                    remove(sftp, &entry.path).await?;
+                }
+            }
+            sftp.remove_dir(path).await.with_context(|| format!("cannot delete folder {path}"))
+        } else {
+            sftp.remove_file(path).await.with_context(|| format!("cannot delete {path}"))
+        }
+    })
+}
+
+// ------------------------------------------------------------- transfers
+
+pub struct Progress<'a> {
+    pub ev: TransferEvent,
+    pub cancel: Arc<AtomicBool>,
+    pub emit: &'a (dyn Fn(&TransferEvent) + Send + Sync),
+    last: Instant,
+}
+
+impl<'a> Progress<'a> {
+    pub fn new(ev: TransferEvent, cancel: Arc<AtomicBool>, emit: &'a (dyn Fn(&TransferEvent) + Send + Sync)) -> Self {
+        Progress { ev, cancel, emit, last: Instant::now() - Duration::from_secs(1) }
+    }
+    fn add(&mut self, n: u64) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        self.ev.done_bytes += n;
+        if self.last.elapsed() >= Duration::from_millis(120) {
+            self.last = Instant::now();
+            (self.emit)(&self.ev);
+        }
+        Ok(())
+    }
+    pub fn finish(mut self, result: &Result<()>) {
+        self.ev.finished = true;
+        self.ev.error = result.as_ref().err().map(|e| format!("{e:#}"));
+        (self.emit)(&self.ev);
+    }
+}
+
+/// Total size of a remote file or folder (recursive).
+fn remote_size<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+    Box::pin(async move {
+        let meta = sftp.metadata(path).await?;
+        if !meta.is_dir() {
+            return Ok(meta.size.unwrap_or(0));
+        }
+        let mut total = 0;
+        for e in list(sftp, path).await? {
+            if e.is_link && e.is_dir {
+                continue; // don't follow folder links (could loop)
+            }
+            total += if e.is_dir { remote_size(sftp, &e.path).await? } else { e.size };
+        }
+        Ok(total)
+    })
+}
+
+fn local_size(path: &Path) -> Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut total = 0;
+        for e in std::fs::read_dir(path)? {
+            total += local_size(&e?.path())?;
+        }
+        Ok(total)
+    } else {
+        Ok(meta.len())
+    }
+}
+
+/// Picks "name", "name (1)", "name (2)"… so downloads never overwrite local files.
+pub fn unique_local_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+/// Downloads a remote file or folder into `local_dir`. Returns the local path created.
+pub async fn download(sftp: &SftpSession, remote: &str, local_dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
+    let name = safe_local_name(&basename(remote))?;
+    let target = unique_local_path(local_dir, &name);
+    progress.ev.local_path = target.to_string_lossy().into_owned();
+    progress.ev.total_bytes = remote_size(sftp, remote).await.unwrap_or(0);
+    download_into(sftp, remote, &target, progress).await?;
+    Ok(target)
+}
+
+fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, progress: &'a mut Progress<'_>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let meta = sftp.metadata(remote).await.with_context(|| format!("cannot open {remote}"))?;
+        if meta.is_dir() {
+            std::fs::create_dir_all(target)?;
+            for e in list(sftp, remote).await? {
+                if e.is_link && e.is_dir {
+                    continue;
+                }
+                let child = target.join(safe_local_name(&e.name)?);
+                download_into(sftp, &e.path, &child, progress).await?;
+            }
+            return Ok(());
+        }
+        let mut src = sftp.open(remote).await.with_context(|| format!("cannot read {remote}"))?;
+        let mut dst = tokio::fs::File::create(target).await.with_context(|| format!("cannot write {}", target.display()))?;
+        let mut buf = vec![0u8; CHUNK];
+        let result: Result<()> = async {
+            loop {
+                let n = src.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).await?;
+                progress.add(n as u64)?;
+            }
+            dst.flush().await?;
+            Ok(())
+        }
+        .await;
+        let _ = src.shutdown().await;
+        if result.is_err() {
+            drop(dst);
+            let _ = std::fs::remove_file(target); // don't leave half-written files behind
+        }
+        result
+    })
+}
+
+/// Uploads a local file or folder into `remote_dir`. Existing remote files are overwritten.
+pub async fn upload(sftp: &SftpSession, local: &Path, remote_dir: &str, progress: &mut Progress<'_>) -> Result<String> {
+    let name = local
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid local path"))?
+        .to_string_lossy()
+        .into_owned();
+    let remote = join(remote_dir, &name);
+    progress.ev.total_bytes = local_size(local).unwrap_or(0);
+    upload_into(sftp, local, &remote, progress).await?;
+    Ok(remote)
+}
+
+fn upload_into<'a>(sftp: &'a SftpSession, local: &'a Path, remote: &'a str, progress: &'a mut Progress<'_>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let meta = std::fs::symlink_metadata(local).with_context(|| format!("cannot read {}", local.display()))?;
+        if meta.is_dir() {
+            if !sftp.try_exists(remote).await.unwrap_or(false) {
+                mkdir(sftp, remote).await?;
+            }
+            for e in std::fs::read_dir(local)? {
+                let e = e?;
+                let child = join(remote, &e.file_name().to_string_lossy());
+                upload_into(sftp, &e.path(), &child, progress).await?;
+            }
+            return Ok(());
+        }
+        let mut src = tokio::fs::File::open(local).await?;
+        let mut dst = sftp.create(remote).await.with_context(|| format!("cannot write {remote}"))?;
+        let mut buf = vec![0u8; CHUNK];
+        let result: Result<()> = async {
+            loop {
+                let n = src.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).await?;
+                progress.add(n as u64)?;
+            }
+            dst.flush().await?;
+            Ok(())
+        }
+        .await;
+        let _ = dst.shutdown().await;
+        if result.is_err() {
+            let _ = sftp.remove_file(remote).await;
+        }
+        result
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        assert_eq!(join("/", "a"), "/a");
+        assert_eq!(join("/home/x", "a"), "/home/x/a");
+        assert_eq!(parent("/home/x/"), "/home");
+        assert_eq!(parent("/home"), "/");
+        assert_eq!(parent("/"), "/");
+        assert_eq!(basename("/a/b.txt"), "b.txt");
+    }
+
+    #[test]
+    fn unsafe_names_rejected() {
+        assert!(safe_local_name("..").is_err());
+        assert!(safe_local_name("a/b").is_err());
+        assert!(safe_local_name("a\\b").is_err());
+        assert_eq!(safe_local_name("log:1?.txt").unwrap(), "log_1_.txt");
+        assert!(safe_local_name("...").is_err());
+    }
+
+    #[test]
+    fn perms() {
+        assert_eq!(perms_string(Some(0o100755)), "rwxr-xr-x");
+        assert_eq!(perms_string(Some(0o640)), "rw-r-----");
+    }
+}

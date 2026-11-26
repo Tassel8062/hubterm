@@ -27,20 +27,27 @@
       </header>
       <div id="main">
         <aside id="sidebar">
-          <div class="side-head">
-            <span>Sessions</span>
-            <span>
-              <button id="btn-folder" class="icon" title="New folder">📁</button>
-            </span>
+          <div class="side-tabs">
+            <button id="side-sessions" class="side-tab active">Sessions</button>
+            <button id="side-sftp" class="side-tab">SFTP</button>
           </div>
-          <div id="tree"></div>
+          <div id="tree-wrap">
+            <div class="side-head">
+              <span>Saved sessions</span>
+              <button id="btn-folder" class="icon" title="New folder">＋📁</button>
+            </div>
+            <div id="tree"></div>
+          </div>
+          <div id="sftp" style="display: none"></div>
         </aside>
+        <div id="resizer" title="Drag to resize"></div>
         <section id="workspace">
           <div id="tabs"></div>
           <div id="views"></div>
           <div id="empty">
             <h2>No open sessions</h2>
             <p>Double-click a saved session, type in Quick connect, or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> for a local shell.</p>
+            <p class="hint">After an SSH login, the SFTP tab on the left shows the server's files. Drag files from Windows onto it to upload; double-click a file to edit it.</p>
           </div>
         </section>
       </div>
