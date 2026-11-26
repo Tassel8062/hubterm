@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HubTerm</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="toolbar">
+        <div class="brand">⌘ HubTerm</div>
+        <button id="btn-new" title="New saved session (Ctrl+Shift+N)">＋ Session</button>
+        <button id="btn-local" title="Open a local shell (Ctrl+Shift+T)">▸ Local shell</button>
+        <select id="shell-select" title="Local shell type"></select>
+        <span class="sep"></span>
+        <button id="btn-split" title="Split the active pane (Ctrl+Shift+D)">⫼ Split</button>
+        <button id="btn-orient" title="Toggle split direction">⇄</button>
+        <button id="btn-multi" title="Multi-execution: type once, send to every open terminal">⚡ Multi-exec</button>
+        <button id="btn-hl" title="Highlight errors, warnings and successes in output">🖍 Highlight</button>
+        <span class="sep"></span>
+        <button disabled title="Planned: SSH tunnel manager">Tunnels</button>
+        <button disabled title="Planned: key generator">Keygen</button>
+        <button disabled title="Planned: macro recorder">Macros</button>
+        <form id="quick" autocomplete="off">
+          <input id="quick-input" placeholder="Quick connect: user@host[:port]" spellcheck="false" />
+        </form>
+      </header>
+      <div id="main">
+        <aside id="sidebar">
+          <div class="side-head">
+            <span>Sessions</span>
+            <span>
+              <button id="btn-folder" class="icon" title="New folder">📁</button>
+            </span>
+          </div>
+          <div id="tree"></div>
+        </aside>
+        <section id="workspace">
+          <div id="tabs"></div>
+          <div id="views"></div>
+          <div id="empty">
+            <h2>No open sessions</h2>
+            <p>Double-click a saved session, type in Quick connect, or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> for a local shell.</p>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div id="modal-root"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
