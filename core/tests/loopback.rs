@@ -418,7 +418,7 @@ impl Sink for TransferSink {
 }
 impl TransferSink {
     async fn wait_ready(&self, id: &str) {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if self.ready.lock().unwrap().iter().any(|r| r == id) {
                 return;
             }

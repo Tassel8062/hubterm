@@ -1,3 +1,11 @@
 [workspace]
 members = ["core", "src-tauri"]
 resolver = "2"
+
+# Key-derivation crates are painfully slow unoptimised; keep tests fast.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.bcrypt-pbkdf]
+opt-level = 3
