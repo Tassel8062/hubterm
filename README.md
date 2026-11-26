@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.5.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.6.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -15,6 +15,11 @@ Current version: **0.5.0** — terminals, SSH session manager, SFTP browser + ed
 - Passwords and passphrases are never written to disk; they are kept in memory until HubTerm closes
 - **Smarter prompts** (v0.4): key files are checked first and only passphrase-protected keys ask for one
 - **SSH agent login** (v0.4): Bitwarden desktop's SSH agent, 1Password, the Windows OpenSSH agent, or Pageant/MobAgent
+- **Settings** (v0.6, ⚙ button): dark/light app theme, terminal colour schemes (HubTerm, Dracula, One Dark, Solarized,
+  Gruvbox, Light), font/size/spacing/cursor, scrollback, copy-on-select, right-click paste, confirm before closing live
+  sessions, your own highlight words/regexes, default shell, SFTP options and download folder; saved to settings.json
+- **Session icons** (v0.6): pick from the Material Design Icons set Home Assistant uses (curated homelab icons + search
+  across 7,000+), with a colour, or use your own picture (shrunk to 64×64)
 - **Import from MobaXterm** (v0.5): reads MobaXterm.ini or an exported .mxtsessions file — folders, host, port, user,
   key file, startup command and SSH gateways (jump hosts); preview with duplicates skipped
 - **Export / import / backups** (v0.5): export all sessions or one folder to a JSON file (no passwords), import it back

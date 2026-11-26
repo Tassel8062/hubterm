@@ -1,6 +1,7 @@
 // SFTP file browser shown in the left sidebar for the focused SSH session.
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { settings, updateSettings } from "./settings";
 import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast } from "./ui";
 
 export interface RemoteEntry {
@@ -75,7 +76,7 @@ function iconFor(e: RemoteEntry): string {
 export class SftpPanel {
   private sessions = new Map<string, SessionView>();
   private current: string | null = null;
-  private showHidden = localStorage.getItem("sftp-hidden") === "on";
+  private showHidden = settings().sftpShowHidden;
   private transfers = new Map<string, TransferRow>();
 
   private empty = el("div", "sftp-empty");
@@ -106,7 +107,7 @@ export class SftpPanel {
     btn("⤒", "Upload files…", () => void this.pickUpload(false));
     this.hiddenBtn = btn("👁", "Show hidden files", () => {
       this.showHidden = !this.showHidden;
-      localStorage.setItem("sftp-hidden", this.showHidden ? "on" : "off");
+      updateSettings({ sftpShowHidden: this.showHidden });
       this.hiddenBtn.classList.toggle("on", this.showHidden);
       this.renderList();
     });
@@ -481,7 +482,7 @@ export class SftpPanel {
     const id = this.current;
     if (!id || !entries.length) return;
     try {
-      const ids = await invoke<string[]>("sftp_download", { id, paths: entries.map((e) => e.path), localDir });
+      const ids = await invoke<string[]>("sftp_download", { id, paths: entries.map((e) => e.path), localDir: localDir ?? settings().downloadDir });
       ids.forEach((tid, i) => this.addTransfer(tid, "download", entries[i].name, id, null));
     } catch (e) {
       toast(errText(e), "error");

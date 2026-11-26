@@ -45,6 +45,8 @@ pub struct SessionConfig {
     pub bitwarden_item: Option<String>,
     /// Item name, for display only.
     pub bitwarden_name: Option<String>,
+    /// Session icon, owned by the UI: {"kind":"mdi","name","path","color"} or {"kind":"image","data"}.
+    pub icon: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

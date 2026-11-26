@@ -12,6 +12,8 @@ import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
 import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
 import { KeysView } from "./keys";
+import { buildRules, loadSettings, onSettingsChange, settings, SettingsView, termTheme, updateSettings } from "./settings";
+import { pickIcon, renderIcon } from "./icons";
 import { exportSessions, importFile, importMobaXterm, LibraryDeps, restoreBackup } from "./library-io";
 import { forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
 
@@ -33,6 +35,7 @@ interface SessionConfig {
   jump_host_id: string | null;
   startup_command: string | null;
   local_shell: string | null;
+  icon?: unknown;
 }
 interface Library {
   folders: string[];
@@ -71,7 +74,7 @@ interface Tab {
   dir: "row" | "column";
   view: HTMLElement;
   editor?: EditorDoc;
-  tool?: "tunnels" | "keys";
+  tool?: "tunnels" | "keys" | "settings";
 }
 
 // ------------------------------------------------------------------ state
@@ -85,7 +88,7 @@ const panesByBackend = new Map<string, Pane>();
 const earlyData = new Map<string, Uint8Array[]>();
 const readyEarly = new Set<string>();
 let multiExec = false;
-let highlightOn = localStorage.getItem("hl") !== "off";
+let highlightOn = true;
 const collapsed = new Set<string>(JSON.parse(localStorage.getItem("collapsed") ?? "[]"));
 let sidebarMode: "sessions" | "sftp" = "sessions";
 
@@ -130,11 +133,7 @@ function setSidebar(mode: "sessions" | "sftp") {
 
 // ------------------------------------------------------- output highlighting
 
-const RULES: { re: RegExp; sgr: string }[] = [
-  { re: /\b(error|errors|fatal|failed|failure|exception|panic|denied|refused|critical|segfault)\b/gi, sgr: "1;31" },
-  { re: /\b(warn|warning|deprecated|timeout|timed out)\b/gi, sgr: "33" },
-  { re: /\b(success|successful|succeeded|passed|ok|done|started|listening)\b/gi, sgr: "32" },
-];
+let RULES = buildRules(settings());
 // Split into escape sequences (left untouched) and plain text (highlighted).
 const ESC_SPLIT = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b.)/;
 function highlight(text: string): string {
@@ -180,13 +179,20 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
   elp.innerHTML = `<div class="pane-head"><span class="pane-title"></span><span class="x" title="Close pane">✕</span></div><div class="term"></div>`;
   (elp.querySelector(".pane-title") as HTMLElement).textContent = title;
 
+  const st = settings();
   const term = new Terminal({
-    fontFamily: '"Cascadia Mono", Consolas, "Courier New", monospace',
-    fontSize: 14,
-    cursorBlink: true,
-    scrollback: 10000,
+    fontFamily: st.fontFamily,
+    fontSize: st.fontSize,
+    lineHeight: st.lineHeight,
+    cursorStyle: st.cursorStyle,
+    cursorBlink: st.cursorBlink,
+    scrollback: st.scrollback,
     allowProposedApi: true,
-    theme: { background: "#0b0e13", foreground: "#d6dde8", cursor: "#5eead4", selectionBackground: "#2a4a52" },
+    theme: termTheme(),
+  });
+  (elp.querySelector(".term") as HTMLElement).style.background = termTheme().background ?? "";
+  term.onSelectionChange(() => {
+    if (settings().copyOnSelect && term.hasSelection()) void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
   });
   const fit = new FitAddon();
   const search = new SearchAddon();
@@ -329,6 +335,11 @@ function activate(tab: Tab) {
 }
 
 async function closeTab(tab: Tab) {
+  const live = tab.panes.filter((p) => p.alive && p.cfgId).length;
+  if (live && settings().confirmCloseLive) {
+    activate(tab);
+    if (!(await askConfirm("Close tab", `This tab has ${live === 1 ? "a live SSH session" : live + " live SSH sessions"}. Disconnect and close it?`, "Close"))) return;
+  }
   if (tab.editor?.editor.isDirty()) {
     activate(tab);
     const name = tab.editor.path.split("/").pop();
@@ -360,6 +371,7 @@ async function closeTab(tab: Tab) {
 function tabTitle(t: Tab): string {
   if (t.tool === "tunnels") return "Tunnels";
   if (t.tool === "keys") return "SSH keys";
+  if (t.tool === "settings") return "Settings";
   if (t.editor) return (t.editor.editor.isDirty() ? "● " : "") + t.editor.path.split("/").pop();
   if (!t.panes.length) return "…";
   const titles = t.panes.map((p) => p.title);
@@ -373,8 +385,13 @@ function renderTabs() {
   for (const t of tabs) {
     const tabEl = el("div", "tab" + (t === activeTab ? " active" : "") + (t.editor ? " editor" : ""));
     const dead = !t.editor && t.panes.length > 0 && t.panes.every((p) => !p.alive);
-    const icon = t.tool === "tunnels" ? "⇄" : t.tool === "keys" ? "🔑" : t.editor ? "✎" : t.panes.some((p) => p.cfgId) ? "🖧" : "▸";
-    const label = el("span", dead ? "dead" : "", `${icon} ${tabTitle(t)}`);
+    const cfg = library.sessions.find((x) => x.id === t.panes.find((p) => p.cfgId)?.cfgId);
+    const label = el("span", "tab-label" + (dead ? " dead" : ""));
+    if (cfg) label.append(renderIcon(cfg.icon, "ssh", 14), el("span", "", tabTitle(t)));
+    else {
+      const icon = t.tool === "tunnels" ? "⇄" : t.tool === "keys" ? "🔑" : t.tool === "settings" ? "⚙" : t.editor ? "✎" : "▸";
+      label.textContent = `${icon} ${tabTitle(t)}`;
+    }
     const x = el("span", "x", "✕");
     x.title = "Close tab (Ctrl+Shift+W)";
     tabEl.append(label, x);
@@ -463,7 +480,7 @@ async function saveEditor(tab: Tab) {
 
 // ------------------------------------------------------------- tool tabs
 
-function openTool(kind: "tunnels" | "keys") {
+function openTool(kind: "tunnels" | "keys" | "settings") {
   const existing = tabs.find((t) => t.tool === kind);
   if (existing) return activate(existing);
   const tab = newTab();
@@ -471,7 +488,15 @@ function openTool(kind: "tunnels" | "keys") {
   tab.view.classList.add("tool-view");
   const inner = el("div", "tool-inner");
   tab.view.appendChild(inner);
-  if (kind === "tunnels") {
+  if (kind === "settings") {
+    new SettingsView(inner, {
+      shells: () => shells,
+      version: appVersion,
+      exportSessions: () => void exportSessions(libraryDeps),
+      restoreBackup: () => void restoreBackup(libraryDeps),
+      importMobaXterm: () => void importMobaXterm(libraryDeps),
+    });
+  } else if (kind === "tunnels") {
     tunnelsView = new TunnelsView(inner, {
       tunnels: () => library.tunnels,
       sessions: () => library.sessions,
@@ -633,7 +658,7 @@ function renderTree() {
       const n = openCount(s.id);
       const row = el("div", "node" + (n > 0 ? " open" : ""));
       const meta = s.kind === "ssh" ? `${s.username ? s.username + "@" : ""}${s.host}` : "local";
-      row.append(el("span", "dot"), el("span", "nm", (s.kind === "ssh" ? "🖧 " : "▸ ") + s.name), el("span", "meta", meta));
+      row.append(el("span", "dot"), renderIcon(s.icon, s.kind === "ssh" ? "ssh" : "local"), el("span", "nm", s.name), el("span", "meta", meta));
       row.title = `${s.name} — ${meta}${n ? ` (${n} open)` : ""}\nDouble-click to connect`;
       row.addEventListener("dblclick", () => void openSession(s));
       row.addEventListener("contextmenu", (e) => sessionMenu(e, s));
@@ -743,6 +768,12 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const body = el("div");
   const kind = sel([["ssh", "SSH"], ["local", "Local shell"]], c.kind);
   const name = inp(c.name, "text", "e.g. QNAP NAS");
+  let icon: unknown = c.icon ?? null;
+  const iconPreview = el("span", "icon-current");
+  const iconBtn = el("button", "", "Change…");
+  iconBtn.type = "button";
+  const iconRow = el("div", "pair");
+  iconRow.append(iconPreview, iconBtn);
   const folderIn = inp(c.folder, "text", "e.g. Homelab/NAS (optional)");
   const host = inp(c.host, "text", "hostname or IP");
   const port = inp(String(c.port || 22), "number");
@@ -790,7 +821,20 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const sourceField = field("Password from", sourceRow);
   const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), sourceField, agentNote, field("Jump host", jump), field("Startup cmd", startup)];
   const localRows = [field("Shell", shellSel)];
-  body.append(field("Type", kind), field("Name", name), field("Folder", folderIn), ...sshRows, ...localRows);
+  body.append(field("Type", kind), field("Name", name), field("Icon", iconRow), field("Folder", folderIn), ...sshRows, ...localRows);
+  const showIcon = () => {
+    iconPreview.innerHTML = "";
+    iconPreview.appendChild(renderIcon(icon, kind.value === "local" ? "local" : "ssh", 22));
+  };
+  showIcon();
+  kind.addEventListener("change", showIcon);
+  iconBtn.addEventListener("click", async () => {
+    const picked = await pickIcon(icon);
+    if (picked !== undefined) {
+      icon = picked;
+      showIcon();
+    }
+  });
   const sync = () => {
     sshRows.forEach((r) => (r.style.display = kind.value === "ssh" ? "" : "none"));
     localRows.forEach((r) => (r.style.display = kind.value === "local" ? "" : "none"));
@@ -828,6 +872,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
     c.jump_host_id = jump.value || null;
     c.startup_command = startup.value.trim() || null;
     c.local_shell = shellSel.value || null;
+    c.icon = icon ?? null;
     c.name = name.value.trim() || (c.kind === "ssh" ? `${c.username ? c.username + "@" : ""}${c.host}` : "Local shell");
     if (c.kind === "ssh" && (!c.host || !c.username)) {
       toast("Host and user are required for SSH", "error");
@@ -937,7 +982,37 @@ async function setupDragDrop() {
 
 // ------------------------------------------------------------------ boot
 
+let appVersion = "";
+
+function applySettingsToTerminals() {
+  const st = settings();
+  RULES = buildRules(st);
+  highlightOn = st.highlightEnabled;
+  $("#btn-hl").classList.toggle("on", highlightOn);
+  for (const p of allPanes()) {
+    p.term.options.fontFamily = st.fontFamily;
+    p.term.options.fontSize = st.fontSize;
+    p.term.options.lineHeight = st.lineHeight;
+    p.term.options.cursorStyle = st.cursorStyle;
+    p.term.options.cursorBlink = st.cursorBlink;
+    p.term.options.scrollback = st.scrollback;
+    p.term.options.theme = termTheme();
+    (p.el.querySelector(".term") as HTMLElement).style.background = termTheme().background ?? "";
+  }
+  requestAnimationFrame(() => activeTab?.panes.forEach((p) => p.fit.fit()));
+}
+
 async function boot() {
+  await loadSettings();
+  RULES = buildRules(settings());
+  highlightOn = settings().highlightEnabled;
+  onSettingsChange(applySettingsToTerminals);
+  try {
+    const { getVersion } = await import("@tauri-apps/api/app");
+    appVersion = await getVersion();
+  } catch {
+    appVersion = "";
+  }
   try {
     library = await invoke<Library>("library_get");
     library.tunnels ??= [];
@@ -952,9 +1027,12 @@ async function boot() {
     o.textContent = s.name;
     shellSelect.appendChild(o);
   }
-  shellSelect.value = localStorage.getItem("shell") ?? shells[0]?.id ?? "";
+  shellSelect.value = settings().defaultShell ?? shells[0]?.id ?? "";
   if (!shellSelect.value && shells[0]) shellSelect.value = shells[0].id;
-  shellSelect.addEventListener("change", () => localStorage.setItem("shell", shellSelect.value));
+  shellSelect.addEventListener("change", () => updateSettings({ defaultShell: shellSelect.value }));
+  onSettingsChange((st) => {
+    if (st.defaultShell && shells.some((x) => x.id === st.defaultShell)) shellSelect.value = st.defaultShell;
+  });
 
   await listen<{ id: string; data: string }>("term-data", (ev) => {
     const bytes = fromB64(ev.payload.data);
@@ -978,7 +1056,7 @@ async function boot() {
     if (focusedPane === pane) {
       syncSftp();
       // Like MobaXterm: show the file browser automatically the first time a session logs in.
-      if (!pane.autoSwitched) {
+      if (!pane.autoSwitched && settings().autoSftp) {
         pane.autoSwitched = true;
         setSidebar("sftp");
       }
@@ -1017,6 +1095,7 @@ async function boot() {
   });
   $("#btn-tunnels").addEventListener("click", () => openTool("tunnels"));
   $("#btn-keys").addEventListener("click", () => openTool("keys"));
+  $("#btn-settings").addEventListener("click", () => openTool("settings"));
 
   $("#btn-new").addEventListener("click", () => editSession(null));
   $("#btn-local").addEventListener("click", () => void openLocal(shellSelect.value || null));
@@ -1039,9 +1118,7 @@ async function boot() {
   const hlBtn = $("#btn-hl");
   hlBtn.classList.toggle("on", highlightOn);
   hlBtn.addEventListener("click", () => {
-    highlightOn = !highlightOn;
-    localStorage.setItem("hl", highlightOn ? "on" : "off");
-    hlBtn.classList.toggle("on", highlightOn);
+    updateSettings({ highlightEnabled: !settings().highlightEnabled });
   });
   $("#quick").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1069,7 +1146,8 @@ async function boot() {
   });
   window.addEventListener("contextmenu", (e) => {
     if ((e.target as HTMLElement).closest(".term")) {
-      // Right-click in a terminal pastes, like PuTTY/MobaXterm.
+      // Right-click in a terminal pastes, like PuTTY/MobaXterm (can be turned off in Settings).
+      if (!settings().rightClickPaste) return;
       e.preventDefault();
       if (focusedPane) navigator.clipboard.readText().then((t) => focusedPane?.term.paste(t)).catch(() => {});
     } else if (!(e.target as HTMLElement).closest("input, textarea, .cm-editor")) e.preventDefault();

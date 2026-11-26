@@ -43,6 +43,7 @@ impl Sink for TauriSink {
 }
 
 struct AppState {
+    settings_path: PathBuf,
     manager: Arc<Manager>,
     bitwarden: Arc<Bitwarden>,
     library_path: PathBuf,
@@ -312,6 +313,50 @@ fn moba_parse(path: String, root: String) -> Result<MobaImport, String> {
     Ok(parsed)
 }
 
+// --------------------------------------------------------------- settings
+
+/// UI settings, stored as JSON next to sessions.json. The UI owns the shape.
+#[tauri::command]
+fn settings_get(state: State<AppState>) -> serde_json::Value {
+    std::fs::read_to_string(&state.settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[tauri::command]
+fn settings_save(state: State<AppState>, settings: serde_json::Value) -> Result<(), String> {
+    if let Some(dir) = state.settings_path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let tmp = state.settings_path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&settings).map_err(err)?).map_err(err)?;
+    std::fs::rename(&tmp, &state.settings_path).map_err(err)
+}
+
+/// Reads a picture for a session icon (the UI shrinks it to a small PNG before storing it).
+#[tauri::command]
+fn read_image_file(path: String) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        _ => return Err("use a PNG, JPG, GIF, WebP, BMP, ICO or SVG image".into()),
+    };
+    let meta = std::fs::metadata(p).map_err(err)?;
+    if meta.len() > 5 * 1024 * 1024 {
+        return Err("image is larger than 5 MB".into());
+    }
+    let bytes = std::fs::read(p).map_err(err)?;
+    Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
+}
+
 #[tauri::command]
 fn forget_host(state: State<AppState>, host: String, port: u16) {
     state.manager.known_hosts().forget(&host, port);
@@ -326,7 +371,7 @@ pub fn run() {
             let manager = Manager::new(Arc::new(TauriSink(app.handle().clone())), known_hosts);
             let library_path = dir.join("sessions.json");
             let library = Library::load(&library_path);
-            app.manage(AppState { manager, bitwarden: Arc::new(Bitwarden::default()), library_path, library: Mutex::new(library) });
+            app.manage(AppState { settings_path: dir.join("settings.json"), manager, bitwarden: Arc::new(Bitwarden::default()), library_path, library: Mutex::new(library) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -369,7 +414,10 @@ pub fn run() {
             library_export,
             library_read_file,
             moba_locations,
-            moba_parse
+            moba_parse,
+            settings_get,
+            settings_save,
+            read_image_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running HubTerm");
