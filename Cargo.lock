@@ -97,17 +97,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "atk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1855,7 +1844,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hubterm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "hubterm-core",
@@ -1869,11 +1858,9 @@ dependencies = [
 
 [[package]]
 name = "hubterm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "base64 0.22.1",
  "futures",
  "portable-pty",
  "rand",
@@ -1881,7 +1868,6 @@ dependencies = [
  "russh-sftp",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
  "uuid",
 ]

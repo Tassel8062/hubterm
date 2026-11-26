@@ -247,6 +247,14 @@ fn ok(id: u32) -> Status {
 }
 
 impl FsSftp {
+    /// Remote paths look like a real server's ("/logs/app.log") and map into `root`.
+    fn real(&self, remote: &str) -> std::path::PathBuf {
+        let mut p = self.root.clone();
+        for part in remote.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            p.push(part);
+        }
+        p
+    }
     fn new_handle(&mut self, h: Open) -> String {
         self.next += 1;
         let key = format!("h{}", self.next);
@@ -264,12 +272,12 @@ impl russh_sftp::server::Handler for FsSftp {
         Ok(Version::new())
     }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let p = if path == "." || path.is_empty() { self.root.to_string_lossy().into_owned() } else { path };
+        let p = if path == "." || path.is_empty() { "/".to_string() } else { path };
         Ok(Name { id, files: vec![SFile::dummy(p)] })
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let mut files = vec![];
-        for e in std::fs::read_dir(&path).map_err(io_status)? {
+        for e in std::fs::read_dir(self.real(&path)).map_err(io_status)? {
             let e = e.map_err(io_status)?;
             let meta = std::fs::symlink_metadata(e.path()).map_err(io_status)?;
             files.push(SFile::new(e.file_name().to_string_lossy().into_owned(), FileAttributes::from(&meta)));
@@ -297,7 +305,7 @@ impl russh_sftp::server::Handler for FsSftp {
             .write(flags.contains(OpenFlags::WRITE))
             .create(flags.contains(OpenFlags::CREATE))
             .truncate(flags.contains(OpenFlags::TRUNCATE))
-            .open(&filename)
+            .open(self.real(&filename))
             .map_err(io_status)?;
         let key = self.new_handle(Open::File(f));
         Ok(Handle { id, handle: key.into() })
@@ -320,11 +328,11 @@ impl russh_sftp::server::Handler for FsSftp {
         Ok(ok(id))
     }
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let m = std::fs::metadata(&path).map_err(io_status)?;
+        let m = std::fs::metadata(self.real(&path)).map_err(io_status)?;
         Ok(Attrs { id, attrs: FileAttributes::from(&m) })
     }
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let m = std::fs::symlink_metadata(&path).map_err(io_status)?;
+        let m = std::fs::symlink_metadata(self.real(&path)).map_err(io_status)?;
         Ok(Attrs { id, attrs: FileAttributes::from(&m) })
     }
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
@@ -333,19 +341,19 @@ impl russh_sftp::server::Handler for FsSftp {
         Ok(Attrs { id, attrs: FileAttributes::from(&m) })
     }
     async fn mkdir(&mut self, id: u32, path: String, _a: FileAttributes) -> Result<Status, Self::Error> {
-        std::fs::create_dir(&path).map_err(io_status)?;
+        std::fs::create_dir(self.real(&path)).map_err(io_status)?;
         Ok(ok(id))
     }
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        std::fs::remove_dir(&path).map_err(io_status)?;
+        std::fs::remove_dir(self.real(&path)).map_err(io_status)?;
         Ok(ok(id))
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        std::fs::remove_file(&path).map_err(io_status)?;
+        std::fs::remove_file(self.real(&path)).map_err(io_status)?;
         Ok(ok(id))
     }
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
-        std::fs::rename(&from, &to).map_err(io_status)?;
+        std::fs::rename(self.real(&from), self.real(&to)).map_err(io_status)?;
         Ok(ok(id))
     }
 }
@@ -415,11 +423,11 @@ async fn sftp_browse_edit_transfer_delete() {
     let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)] };
     let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
     sink.wait_ready(&id).await;
-    let r = |p: &str| remote.join(p).to_string_lossy().into_owned();
+    let r = |p: &str| format!("/{p}");
 
     // browse
     let home = m.sftp_home(&id).await.unwrap();
-    assert_eq!(home, remote.to_string_lossy());
+    assert_eq!(home, "/");
     let entries = m.sftp_list(&id, &home).await.unwrap();
     let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
     assert_eq!(names, vec![("logs", true), ("blob.bin", false), ("hello.conf", false)], "folders first, then files A–Z");
@@ -474,7 +482,7 @@ async fn sftp_cancel_removes_partial_file() {
     let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
     sink.wait_ready(&id).await;
     let local = tmpdir("local-c");
-    let ids = m.sftp_download(&id, vec![remote.join("big.bin").to_string_lossy().into_owned()], local.clone()).await.unwrap();
+    let ids = m.sftp_download(&id, vec!["/big.bin".to_string()], local.clone()).await.unwrap();
     m.cancel_transfer(&ids[0]);
     let done = sink.wait_finished(1).await;
     assert_eq!(done[0].error.as_deref(), Some("cancelled"));
