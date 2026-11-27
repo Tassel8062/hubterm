@@ -15,7 +15,8 @@ import { KeysView } from "./keys";
 import { buildRules, loadSettings, onSettingsChange, settings, SettingsView, termTheme, updateSettings } from "./settings";
 import { pickIcon, renderIcon } from "./icons";
 import { exportSessions, importFile, importMobaXterm, LibraryDeps, restoreBackup } from "./library-io";
-import { forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
+import { MenuBar } from "./menubar";
+import { ensureBitwarden, forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
 
 // ------------------------------------------------------------------ types
 
@@ -215,7 +216,8 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
       return false;
     }
     if (mod && e.key.toLowerCase() === "v") {
-      navigator.clipboard.readText().then((t) => term.paste(t)).catch(() => {});
+      // Don't send ^V to the shell; the browser's own paste event then delivers the text once
+      // (reading the clipboard here as well pasted everything twice).
       return false;
     }
     if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
@@ -223,7 +225,10 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
       return false;
     }
     // Let app-level shortcuts through to the window handler.
-    if (mod && e.shiftKey && ["t", "n", "d", "w"].includes(e.key.toLowerCase())) return false;
+    if (mod && e.shiftKey && ["t", "n", "d", "w", "b", "q"].includes(e.key.toLowerCase())) return false;
+    // App shortcuts that aren't Ctrl+letter, so shells/tmux keep their keys.
+    if (mod && !e.shiftKey && [",", "=", "+", "-", "0"].includes(e.key)) return false;
+    if (e.key === "F11") return false;
     if (mod && e.key === "Tab") return false;
     return true;
   });
@@ -984,6 +989,169 @@ async function setupDragDrop() {
 
 let appVersion = "";
 
+// ------------------------------------------------------------------ menu bar
+
+function zoom(step: number) {
+  const size = step === 0 ? 14 : Math.max(8, Math.min(32, settings().fontSize + step));
+  updateSettings({ fontSize: size });
+}
+
+function toggleSidebar() {
+  const hidden = $("#sidebar").style.display === "none";
+  $("#sidebar").style.display = hidden ? "" : "none";
+  $("#resizer").style.display = hidden ? "" : "none";
+  requestAnimationFrame(() => activeTab?.panes.forEach((p) => p.fit.fit()));
+}
+
+async function toggleFullscreen() {
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const w = getCurrentWindow();
+    await w.setFullscreen(!(await w.isFullscreen()));
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+}
+
+function focusedTerm(): Terminal | null {
+  return activeTab && !activeTab.editor && !activeTab.tool ? focusedPane?.term ?? null : null;
+}
+
+/** A dialog with just a Close button. */
+function infoDialog(title: string, body: HTMLElement) {
+  modal(title, body, () => true, "Close");
+  document.querySelector(".backdrop:last-child .actions button:not(.primary)")?.remove();
+}
+
+function showShortcuts() {
+  const rows: [string, string][] = [
+    ["Ctrl+Shift+T", "New local shell"],
+    ["Ctrl+Shift+N", "New saved session"],
+    ["Ctrl+Shift+Q", "Quick connect"],
+    ["Ctrl+Shift+D", "Split the current pane"],
+    ["Ctrl+Shift+W", "Close tab"],
+    ["Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"],
+    ["Ctrl+C (with a selection) or Ctrl+Shift+C", "Copy"],
+    ["Ctrl+V, Ctrl+Shift+V or right-click", "Paste"],
+    ["Ctrl+Shift+F", "Find in terminal"],
+    ["Ctrl+= / Ctrl+- / Ctrl+0", "Bigger / smaller / normal text"],
+    ["Ctrl+Shift+B", "Show or hide the sidebar"],
+    ["Ctrl+,", "Settings"],
+    ["F11", "Full screen"],
+    ["Tap Alt (or Alt+F/E/V/T/H outside a terminal)", "Open the menus — then arrows, Enter, Esc"],
+    ["Ctrl+S", "Save (in the file editor)"],
+    ["F2 / Delete / F5", "Rename / delete / refresh (SFTP list)"],
+  ];
+  const body = el("div", "shortcuts");
+  for (const [k, d] of rows) body.append(el("kbd", "", k), el("span", "", d));
+  infoDialog("Keyboard shortcuts", body);
+}
+
+function showAbout() {
+  const body = el("div", "about");
+  body.append(
+    el("div", "about-name", "HubTerm"),
+    el("div", "dim", `Version ${appVersion || "dev"} · ${navigator.userAgent.includes("ARM64") || navigator.userAgent.includes("aarch64") ? "ARM64" : "Windows"}`),
+    el("p", "", "Terminal, SSH, SFTP, tunnels and keys in one window."),
+    el("p", "dim", "Built with Tauri, xterm.js, russh, CodeMirror and Material Design Icons (Pictogrammers)."),
+  );
+  infoDialog("About HubTerm", body);
+}
+
+function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
+  const noTerm = () => !focusedTerm();
+  return new MenuBar($("#menubar"), [
+    {
+      label: "File",
+      key: "F",
+      items: [
+        { label: "New session…", shortcut: "Ctrl+Shift+N", run: () => editSession(null) },
+        { label: "New local shell", shortcut: "Ctrl+Shift+T", run: () => void openLocal(shellSelect.value || null) },
+        { label: "New folder…", run: () => void newFolder() },
+        { label: "Quick connect…", shortcut: "Ctrl+Shift+Q", run: () => $("#quick-input").focus() },
+        "-",
+        { label: "Import from MobaXterm…", run: () => void importMobaXterm(libraryDeps) },
+        { label: "Import from a HubTerm file…", run: () => void importFile(libraryDeps) },
+        { label: "Export all sessions…", run: () => void exportSessions(libraryDeps) },
+        { label: "Restore a backup…", run: () => void restoreBackup(libraryDeps) },
+        "-",
+        { label: "Settings…", shortcut: "Ctrl+,", run: () => openTool("settings") },
+        "-",
+        { label: "Close tab", shortcut: "Ctrl+Shift+W", disabled: () => !activeTab, run: () => activeTab && void closeTab(activeTab) },
+        {
+          label: "Exit",
+          run: async () => {
+            const live = allPanes().filter((p) => p.alive && p.cfgId).length;
+            if (live && settings().confirmCloseLive && !(await askConfirm("Exit HubTerm", `${live} SSH session${live === 1 ? " is" : "s are"} still connected. Disconnect and exit?`, "Exit"))) return;
+            const { getCurrentWindow } = await import("@tauri-apps/api/window");
+            await getCurrentWindow().close();
+          },
+        },
+      ],
+    },
+    {
+      label: "Edit",
+      key: "E",
+      items: [
+        { label: "Copy", shortcut: "Ctrl+Shift+C", disabled: () => !focusedTerm()?.hasSelection(), run: () => void navigator.clipboard.writeText(focusedTerm()?.getSelection() ?? "") },
+        { label: "Paste", shortcut: "Ctrl+V", disabled: noTerm, run: () => void navigator.clipboard.readText().then((t) => focusedTerm()?.paste(t)) },
+        { label: "Select all", disabled: noTerm, run: () => focusedTerm()?.selectAll() },
+        "-",
+        { label: "Find in terminal…", shortcut: "Ctrl+Shift+F", disabled: noTerm, run: () => focusedPane && openSearch(focusedPane) },
+        { label: "Clear scrollback", disabled: noTerm, run: () => focusedTerm()?.clear() },
+      ],
+    },
+    {
+      label: "View",
+      key: "V",
+      items: [
+        { label: "Sessions panel", checked: () => sidebarMode === "sessions" && $("#sidebar").style.display !== "none", run: () => (($("#sidebar").style.display = ""), ($("#resizer").style.display = ""), setSidebar("sessions")) },
+        { label: "SFTP panel", checked: () => sidebarMode === "sftp" && $("#sidebar").style.display !== "none", run: () => (($("#sidebar").style.display = ""), ($("#resizer").style.display = ""), setSidebar("sftp")) },
+        { label: "Show sidebar", shortcut: "Ctrl+Shift+B", checked: () => $("#sidebar").style.display !== "none", run: toggleSidebar },
+        "-",
+        { label: "Split pane", shortcut: "Ctrl+Shift+D", disabled: noTerm, run: () => void splitActive() },
+        { label: "Change split direction", disabled: () => !activeTab || activeTab.panes.length < 2, run: () => $("#btn-orient").click() },
+        "-",
+        { label: "Bigger text", shortcut: "Ctrl+=", run: () => zoom(1) },
+        { label: "Smaller text", shortcut: "Ctrl+-", run: () => zoom(-1) },
+        { label: "Normal text size", shortcut: "Ctrl+0", run: () => zoom(0) },
+        "-",
+        { label: "Light theme", checked: () => settings().uiTheme === "light", run: () => updateSettings({ uiTheme: settings().uiTheme === "light" ? "dark" : "light" }) },
+        { label: "Full screen", shortcut: "F11", run: () => void toggleFullscreen() },
+      ],
+    },
+    {
+      label: "Tools",
+      key: "T",
+      items: [
+        { label: "SSH tunnels", run: () => openTool("tunnels") },
+        { label: "SSH keys", run: () => openTool("keys") },
+        "-",
+        { label: "Multi-exec (type into every terminal)", checked: () => multiExec, run: () => $("#btn-multi").click() },
+        { label: "Output highlighting", checked: () => settings().highlightEnabled, run: () => updateSettings({ highlightEnabled: !settings().highlightEnabled }) },
+        "-",
+        {
+          label: "Bitwarden: unlock / lock",
+          checked: () => $("#btn-bw").classList.contains("on"),
+          run: () => ($("#btn-bw").style.display !== "none" ? $("#btn-bw").click() : void ensureBitwarden()),
+        },
+        "-",
+        { label: "Settings…", shortcut: "Ctrl+,", run: () => openTool("settings") },
+      ],
+    },
+    {
+      label: "Help",
+      key: "H",
+      items: [
+        { label: "Keyboard shortcuts", run: showShortcuts },
+        { label: "About HubTerm", run: showAbout },
+      ],
+    },
+  ]);
+}
+
+let menuBar: MenuBar;
+
 function applySettingsToTerminals() {
   const st = settings();
   RULES = buildRules(st);
@@ -1027,6 +1195,7 @@ async function boot() {
     o.textContent = s.name;
     shellSelect.appendChild(o);
   }
+  menuBar = buildMenus(shellSelect);
   shellSelect.value = settings().defaultShell ?? shells[0]?.id ?? "";
   if (!shellSelect.value && shells[0]) shellSelect.value = shells[0].id;
   shellSelect.addEventListener("change", () => updateSettings({ defaultShell: shellSelect.value }));
@@ -1130,6 +1299,7 @@ async function boot() {
   $("#side-sftp").addEventListener("click", () => setSidebar("sftp"));
 
   window.addEventListener("keydown", (e) => {
+    if (menuBar.isOpen()) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key === "Tab" && tabs.length > 1) {
       e.preventDefault();
@@ -1137,12 +1307,21 @@ async function boot() {
       activate(tabs[(i + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length]);
       return;
     }
+    if (e.key === "F11") return (e.preventDefault(), void toggleFullscreen());
+    if (mod && !e.shiftKey && !e.altKey) {
+      if (e.key === ",") return (e.preventDefault(), openTool("settings"));
+      if (e.key === "=" || e.key === "+") return (e.preventDefault(), zoom(1));
+      if (e.key === "-") return (e.preventDefault(), zoom(-1));
+      if (e.key === "0") return (e.preventDefault(), zoom(0));
+    }
     if (!mod || !e.shiftKey) return;
     const k = e.key.toLowerCase();
     if (k === "t") (e.preventDefault(), void openLocal(shellSelect.value || null));
     else if (k === "n") (e.preventDefault(), editSession(null));
     else if (k === "d") (e.preventDefault(), void splitActive());
     else if (k === "w" && activeTab) (e.preventDefault(), void closeTab(activeTab));
+    else if (k === "b") (e.preventDefault(), toggleSidebar());
+    else if (k === "q") (e.preventDefault(), $("#quick-input").focus());
   });
   window.addEventListener("contextmenu", (e) => {
     if ((e.target as HTMLElement).closest(".term")) {

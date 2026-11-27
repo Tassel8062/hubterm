@@ -255,3 +255,22 @@ body { background: var(--bg); }
 .rule-row input[type=text] { flex: 1; }
 .rule-row input.bad { outline: 1px solid var(--danger); }
 .set-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* ---------------------------------------------------------------- menu bar */
+#menubar { display: flex; gap: 1px; padding: 2px 6px; background: var(--panel); border-bottom: 1px solid var(--line); user-select: none; }
+.menu-top { background: transparent; border: 0; border-radius: 4px; padding: 3px 10px; color: var(--text); font-size: 13px; }
+.menu-top:hover, .menu-top.open { background: var(--panel2); }
+.menu-top u { text-decoration: none; }
+body.alt-held .menu-top u, .menu-top.open u { text-decoration: underline; }
+.menu-dropdown { position: fixed; z-index: 80; min-width: 250px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-shadow: 0 10px 28px rgba(0,0,0,.45); }
+.menu-item { display: grid; grid-template-columns: 18px 1fr auto; gap: 6px; align-items: center; padding: 5px 10px 5px 6px; border-radius: 4px; cursor: default; white-space: nowrap; }
+.menu-item.active, .menu-item:hover { background: var(--accent-d); color: #fff; }
+.menu-item.active .menu-shortcut, .menu-item:hover .menu-shortcut { color: #e6fffb; }
+.menu-item.disabled { opacity: .4; } .menu-item.disabled:hover { background: transparent; color: inherit; }
+.menu-check { color: var(--accent); text-align: center; } .menu-item:hover .menu-check, .menu-item.active .menu-check { color: #fff; }
+.menu-shortcut { color: var(--dim); font-size: 11px; padding-left: 24px; }
+.menu-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.shortcuts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; align-items: center; }
+.shortcuts kbd { font-size: 11px; white-space: nowrap; justify-self: start; }
+.about { text-align: center; } .about-name { font-size: 22px; font-weight: 600; color: var(--accent); }
+.about p { margin: 8px 0; }
