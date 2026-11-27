@@ -301,3 +301,7 @@ label.check input { margin: 0; }
 .autobackup { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
 .autobackup h4 { margin: 6px 0 0; }
 .backup-status { font-size: 12px; word-break: break-all; }
+.row label.check { color: var(--text); justify-self: start; }
+.row label.check input[type="checkbox"] { width: auto; flex: none; }
+.row .checks select { width: 100%; }
+.row .pair input[type="number"] { width: 90px; }

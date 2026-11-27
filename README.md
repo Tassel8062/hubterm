@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.7.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.8.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -20,6 +20,15 @@ Current version: **0.7.0** — terminals, SSH session manager, SFTP browser + ed
   terminal open in your browser only after you confirm the address (http/https only); saved keys are locked to your
   Windows user; imported sessions/tunnels are sanitised; limits on folder depth, tunnel connections and file sizes;
   downloaded names that Windows treats specially (CON, NUL, COM1, hidden Unicode) are made safe
+- **Remote Desktop (RDP)** (v0.8): RDP sessions in the session tree, opened in Windows' Remote Desktop app; full screen
+  or window, all monitors, clipboard/drive/printer sharing, sound, admin session; optional SSH jump host (a private
+  tunnel is made and closed with the window); password typed in Remote Desktop or taken from Bitwarden (handed over via
+  Windows Credential Manager for that connection only); MobaXterm RDP sessions are imported too
+- **Automatic backups** (v0.8): Settings → Sessions & backup — back up sessions, tunnels, settings and trusted servers to
+  a folder you choose (OneDrive, NAS share…) hourly/6-hourly/daily/weekly, keep the newest N; File → Back up everything
+  now / Restore from a backup file…
+- **Copy-on-select** (v0.8): on by default; copies when you release the mouse, shows a “Copied” badge, retries if another
+  program is holding the clipboard and tells you if it still can't
 - **Copy-on-select fix** (v0.7): text is copied once when the mouse button is released, in order — no more lost or
   stale copies. In tmux/htop/vim (mouse mode) hold Shift while dragging
 - **Agent: only this key** (v0.7): pin a session to one key from the SSH agent (fingerprint or comment)
@@ -53,7 +62,7 @@ Current version: **0.7.0** — terminals, SSH session manager, SFTP browser + ed
   convert them, save with locked-down permissions, install the public key on a server in one click, switch a session to it
 
 ## Not built yet (buttons are greyed out or absent)
-Dragging files *out* to Explorer (use Download), macros, X11 server, RDP/VNC/Telnet/FTP/Mosh,
+Dragging files *out* to Explorer (use Download), macros, X11 server, VNC/Telnet/FTP/Mosh,
 bundled Unix toolset, text/folder diff, network utilities.
 
 ## Build on Windows
