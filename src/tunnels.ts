@@ -1,6 +1,6 @@
 // SSH tunnel manager tab: saved port forwards with start/stop and live status.
 import { invoke } from "@tauri-apps/api/core";
-import { askConfirm, el, errText, field, humanSize, inp, modal, sel, toast } from "./ui";
+import { askConfirm, el, errText, field, humanSize, inp, modal, sel, toast, copyText } from "./ui";
 
 export interface TunnelConfig {
   id: string;
@@ -136,7 +136,7 @@ export class TunnelsView {
         copy.title = "Copy the local address to paste into a browser or app";
         copy.addEventListener("click", () => {
           const addr = st?.listen ?? `${t.listen_host || "127.0.0.1"}:${t.listen_port}`;
-          void navigator.clipboard.writeText(t.kind === "local" ? addr.replace(/^127\.0\.0\.1/, "localhost") : addr);
+          void copyText(t.kind === "local" ? addr.replace(/^127\.0\.0\.1/, "localhost") : addr);
           toast("Copied " + addr);
         });
         actions.appendChild(copy);

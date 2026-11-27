@@ -173,3 +173,35 @@ export function contextMenu(e: MouseEvent, items: (MenuItem | "-")[]) {
   };
   setTimeout(() => window.addEventListener("mousedown", onDown, true), 0);
 }
+
+// ------------------------------------------------------------------ clipboard
+
+let clipChain: Promise<void> = Promise.resolve();
+
+/**
+ * Copies text using Windows' native clipboard. Writes are queued so they land in the order they
+ * were made — otherwise an earlier, slower write could overwrite a newer selection.
+ */
+export function copyText(text: string): Promise<void> {
+  clipChain = clipChain
+    .then(async () => {
+      try {
+        const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+        await writeText(text);
+      } catch {
+        await navigator.clipboard.writeText(text);
+      }
+    })
+    .catch(() => {});
+  return clipChain;
+}
+
+export async function readClipboard(): Promise<string> {
+  await clipChain; // a paste right after a copy should see the copied text
+  try {
+    const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
+    return (await readText()) ?? "";
+  } catch {
+    return navigator.clipboard.readText();
+  }
+}

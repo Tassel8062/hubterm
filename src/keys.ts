@@ -1,7 +1,7 @@
 // SSH key tool tab: generate / open / convert keys, save them, install on a server.
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { el, errText, field, inp, modal, sel, toast } from "./ui";
+import { el, errText, field, inp, modal, sel, toast, copyText } from "./ui";
 
 export interface KeyInfo {
   private_openssh: string;
@@ -138,7 +138,7 @@ export class KeysView {
 
     const copy = el("button", "", "Copy public key");
     copy.addEventListener("click", () => {
-      void navigator.clipboard.writeText(k.public_openssh);
+      void copyText(k.public_openssh);
       toast("Public key copied");
     });
     const saveBtn = el("button", this.savedPath ? "" : "primary", this.savedPath ? "Save again…" : "Save key files…");

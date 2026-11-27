@@ -7,7 +7,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
-import { $, askConfirm, askText, contextMenu, el, errText, field, inp, modal, sel, toast } from "./ui";
+import { $, askConfirm, askText, contextMenu, copyText, el, errText, field, inp, modal, readClipboard, sel, toast } from "./ui";
 import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
 import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
@@ -192,8 +192,23 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
     theme: termTheme(),
   });
   (elp.querySelector(".term") as HTMLElement).style.background = termTheme().background ?? "";
-  term.onSelectionChange(() => {
-    if (settings().copyOnSelect && term.hasSelection()) void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+  // Copy-on-select: copy once when the mouse is released (also if released outside the pane),
+  // not on every selection change while dragging.
+  const termEl = elp.querySelector(".term") as HTMLElement;
+  let selecting = false;
+  termEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    selecting = true;
+    // Programs like tmux (mouse mode), htop, mc or vim (mouse=a) take over the mouse; text is
+    // then selected with Shift+drag. Explain that once.
+    if (!e.shiftKey && term.modes.mouseTrackingMode !== "none") showShiftSelectTip();
+  });
+  window.addEventListener("mouseup", (e) => {
+    if (!selecting || e.button !== 0 || !elp.isConnected) return;
+    selecting = false;
+    setTimeout(() => {
+      if (settings().copyOnSelect && term.hasSelection()) void copyText(term.getSelection());
+    }, 0);
   });
   const fit = new FitAddon();
   const search = new SearchAddon();
@@ -207,12 +222,12 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
     if (e.type !== "keydown") return true;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.shiftKey && e.key === "c" && term.hasSelection()) {
-      void navigator.clipboard.writeText(term.getSelection());
+      void copyText(term.getSelection());
       term.clearSelection();
       return false;
     }
     if (mod && e.key.toLowerCase() === "c" && e.shiftKey) {
-      void navigator.clipboard.writeText(term.getSelection());
+      if (term.hasSelection()) void copyText(term.getSelection());
       return false;
     }
     if (mod && e.key.toLowerCase() === "v") {
@@ -413,6 +428,13 @@ function renderTabs() {
   }
 }
 
+let shiftTipShown = false;
+function showShiftSelectTip() {
+  if (shiftTipShown) return;
+  shiftTipShown = true;
+  toast("This program is using the mouse — hold Shift while dragging to select text.");
+}
+
 // ------------------------------------------------------------ saving output
 
 /**
@@ -458,7 +480,7 @@ function tabMenu(e: MouseEvent, t: Tab) {
   const cfg = library.sessions.find((x) => x.id === pane?.cfgId);
   contextMenu(e, [
     { label: "Save output to text file…", disabled: !pane, run: () => pane && void saveOutput(pane) },
-    { label: "Copy all output", disabled: !pane, run: () => pane && void navigator.clipboard.writeText(terminalText(pane.term)).then(() => toast("Output copied")) },
+    { label: "Copy all output", disabled: !pane, run: () => pane && void copyText(terminalText(pane.term)).then(() => toast("Output copied")) },
     { label: "Clear scrollback", disabled: !pane, run: () => pane?.term.clear() },
     "-",
     { label: "Open another tab of this session", disabled: !cfg, run: () => cfg && void openSession(cfg) },
@@ -1151,15 +1173,15 @@ function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
       label: "Edit",
       key: "E",
       items: [
-        { label: "Copy", shortcut: "Ctrl+Shift+C", disabled: () => !focusedTerm()?.hasSelection(), run: () => void navigator.clipboard.writeText(focusedTerm()?.getSelection() ?? "") },
-        { label: "Paste", shortcut: "Ctrl+V", disabled: noTerm, run: () => void navigator.clipboard.readText().then((t) => focusedTerm()?.paste(t)) },
+        { label: "Copy", shortcut: "Ctrl+Shift+C", disabled: () => !focusedTerm()?.hasSelection(), run: () => void copyText(focusedTerm()?.getSelection() ?? "") },
+        { label: "Paste", shortcut: "Ctrl+V", disabled: noTerm, run: () => void readClipboard().then((t) => focusedTerm()?.paste(t)) },
         { label: "Select all", disabled: noTerm, run: () => focusedTerm()?.selectAll() },
         "-",
         { label: "Find in terminal…", shortcut: "Ctrl+Shift+F", disabled: noTerm, run: () => focusedPane && openSearch(focusedPane) },
         { label: "Clear scrollback", disabled: noTerm, run: () => focusedTerm()?.clear() },
         "-",
         { label: "Save output to text file…", shortcut: "Ctrl+Shift+S", disabled: noTerm, run: () => focusedPane && void saveOutput(focusedPane) },
-        { label: "Copy all output", disabled: noTerm, run: () => focusedPane && void navigator.clipboard.writeText(terminalText(focusedPane.term)).then(() => toast("Output copied")) },
+        { label: "Copy all output", disabled: noTerm, run: () => focusedPane && void copyText(terminalText(focusedPane.term)).then(() => toast("Output copied")) },
       ],
     },
     {
@@ -1390,7 +1412,7 @@ async function boot() {
       // Right-click in a terminal pastes, like PuTTY/MobaXterm (can be turned off in Settings).
       if (!settings().rightClickPaste) return;
       e.preventDefault();
-      if (focusedPane) navigator.clipboard.readText().then((t) => focusedPane?.term.paste(t)).catch(() => {});
+      if (focusedPane) readClipboard().then((t) => focusedPane?.term.paste(t)).catch(() => {});
     } else if (!(e.target as HTMLElement).closest("input, textarea, .cm-editor")) e.preventDefault();
   });
 

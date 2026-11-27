@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { settings, updateSettings } from "./settings";
-import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast } from "./ui";
+import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast, copyText } from "./ui";
 
 export interface RemoteEntry {
   name: string;
@@ -412,7 +412,7 @@ export class SftpPanel {
       { label: "Download to…", run: () => void this.downloadTo(sel) },
       "-",
       { label: "Rename…", disabled: many, run: () => void this.rename(e) },
-      { label: "Copy path", run: () => void navigator.clipboard.writeText(sel.map((s) => s.path).join("\n")) },
+      { label: "Copy path", run: () => void copyText(sel.map((s) => s.path).join("\n")) },
       "-",
       { label: many ? `Delete ${sel.length} items…` : "Delete…", danger: true, run: () => void this.remove(sel) },
     );
@@ -427,7 +427,7 @@ export class SftpPanel {
       { label: "Upload files…", run: () => void this.pickUpload(false) },
       { label: "Upload folder…", run: () => void this.pickUpload(true) },
       "-",
-      { label: "Copy current path", run: () => void navigator.clipboard.writeText(this.view()?.cwd ?? "") },
+      { label: "Copy current path", run: () => void copyText(this.view()?.cwd ?? "") },
     ]);
   }
 
