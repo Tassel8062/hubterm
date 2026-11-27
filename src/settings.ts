@@ -1,6 +1,5 @@
 // App settings: model, persistence (settings.json via the backend) and the Settings tab.
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { ITheme } from "@xterm/xterm";
 import { el, field, inp, sel, toast } from "./ui";
 
@@ -27,6 +26,8 @@ export interface Settings {
   highlightDefaults: boolean;
   highlightRules: HighlightRule[];
   autoSftp: boolean;
+  /** How long passwords/passphrases that worked are kept in memory: "run" | "15m" | "never". */
+  rememberSecrets: "run" | "15m" | "never";
   sftpShowHidden: boolean;
   downloadDir: string | null;
 }
@@ -48,6 +49,7 @@ export const DEFAULTS: Settings = {
   highlightDefaults: true,
   highlightRules: [],
   autoSftp: true,
+  rememberSecrets: "run",
   sftpShowHidden: false,
   downloadDir: null,
 };
@@ -332,8 +334,9 @@ export class SettingsView {
     const dlPick = el("button", "", "Change…");
     const dlReset = el("button", "", "Reset");
     dlPick.addEventListener("click", async () => {
-      const d = await openDialog({ directory: true, title: "Download SFTP files to" });
-      if (typeof d === "string") {
+      // Picked through the backend, which remembers that this folder may receive downloads.
+      const d = await invoke<string | null>("pick_folder", { title: "Download SFTP files to", remember: true }).catch(() => null);
+      if (d) {
         updateSettings({ downloadDir: d });
         dlLabel.textContent = d;
       }
@@ -344,6 +347,45 @@ export class SettingsView {
     });
     dl.append(dlLabel, dlPick, dlReset);
     s.appendChild(field("Downloads go to", dl));
+
+    // Security
+    const sec = this.section("Security", "Passwords and passphrases are never written to disk. This controls how long ones that worked stay in memory.");
+    const rem = sel(
+      [
+        ["run", "Until HubTerm closes"],
+        ["15m", "For 15 minutes"],
+        ["never", "Don't remember (ask every time)"],
+      ],
+      current.rememberSecrets,
+    );
+    rem.addEventListener("change", () => updateSettings({ rememberSecrets: rem.value as Settings["rememberSecrets"] }));
+    sec.appendChild(field("Remember passwords", rem));
+    sec.appendChild(el("h4", "", "Trusted servers"));
+    sec.appendChild(el("p", "dim", "Servers whose identity (host key) you've accepted. Remove one to be asked again next time you connect."));
+    const hostsBox = el("div", "known-hosts");
+    sec.appendChild(hostsBox);
+    const drawHosts = async () => {
+      hostsBox.innerHTML = "";
+      let hosts: { host: string; port: number; fingerprint: string }[] = [];
+      try {
+        hosts = await invoke("known_hosts_list");
+      } catch {
+        /* outside Tauri */
+      }
+      if (!hosts.length) hostsBox.appendChild(el("div", "dim", "None yet."));
+      for (const h of hosts) {
+        const row = el("div", "kh-row");
+        const del = el("button", "icon", "✕");
+        del.title = "Forget this server's key";
+        del.addEventListener("click", async () => {
+          await invoke("forget_host", { host: h.host, port: h.port });
+          void drawHosts();
+        });
+        row.append(el("span", "", `${h.host}${h.port !== 22 ? ":" + h.port : ""}`), el("code", "", h.fingerprint), del);
+        hostsBox.appendChild(row);
+      }
+    };
+    void drawHosts();
 
     // Sessions & backup
     const b = this.section("Sessions & backup", "No passwords are ever saved in HubTerm's files, so exports are safe to keep.");

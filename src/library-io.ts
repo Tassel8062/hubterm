@@ -1,6 +1,5 @@
 // Import from MobaXterm, export/import HubTerm files, and restore automatic backups.
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { askConfirm, el, errText, field, inp, modal, sel, toast } from "./ui";
 
 interface Session {
@@ -28,6 +27,7 @@ interface MobaImport {
   sessions: Session[];
   folders: string[];
   skipped: [string, string, string][];
+  warnings: string[];
 }
 interface BackupInfo {
   file: string;
@@ -86,18 +86,15 @@ export async function importMobaXterm(deps: LibraryDeps) {
     path = await new Promise<string | null>((resolve) => modal("Import from MobaXterm", body, () => (resolve(pick.value), true), "Next", () => resolve(null)));
     if (path === null) return;
   }
-  if (!path || path === "__other") {
-    const picked = await openDialog({ title: "MobaXterm.ini or exported .mxtsessions file", filters: [{ name: "MobaXterm sessions", extensions: ["ini", "mxtsessions"] }, { name: "All files", extensions: ["*"] }] });
-    if (typeof picked !== "string") return;
-    path = picked;
-  }
-  let parsed: MobaImport;
+  // A detected location is passed by name; "another file" is picked in a dialog run by the backend.
+  const choice = path && path !== "__other" ? path : null;
+  let parsed: MobaImport | null;
   try {
-    parsed = await invoke<MobaImport>("moba_parse", { path, root: "" });
+    parsed = await invoke<MobaImport | null>("moba_parse", { choice, root: "" });
   } catch (e) {
     return toast(errText(e), "error");
   }
-  showMobaPreview(deps, parsed);
+  if (parsed) showMobaPreview(deps, parsed);
 }
 
 function showMobaPreview(deps: LibraryDeps, parsed: MobaImport) {
@@ -139,6 +136,7 @@ function showMobaPreview(deps: LibraryDeps, parsed: MobaImport) {
     for (const [name, folder, why] of parsed.skipped) sk.appendChild(el("div", "dim", `${folder ? folder + " / " : ""}${name} — ${why}`));
     body.appendChild(sk);
   }
+  for (const w of parsed.warnings ?? []) body.appendChild(el("div", "warn-text", "⚠ " + w));
   body.appendChild(el("div", "note", "Passwords aren't imported (MobaXterm encrypts them). Sessions with a key file keep using it — .ppk keys work as they are."));
 
   modal(
@@ -192,10 +190,9 @@ export async function exportSessions(deps: LibraryDeps, folder?: string) {
   }
   const date = new Date().toISOString().slice(0, 10);
   const base = folder ? folder.split("/").pop() : "sessions";
-  const path = await saveDialog({ title: "Export sessions", defaultPath: `hubterm-${base}-${date}.json`, filters: [{ name: "HubTerm sessions", extensions: ["json"] }] });
-  if (!path) return;
   try {
-    await invoke("library_export", { library: out, path });
+    const path = await invoke<string | null>("library_export", { library: out, defaultName: `hubterm-${base}-${date}.json` });
+    if (!path) return;
     toast(`Exported ${out.sessions.length} session${out.sessions.length === 1 ? "" : "s"} — no passwords are included`);
   } catch (e) {
     toast(errText(e), "error");
@@ -203,11 +200,13 @@ export async function exportSessions(deps: LibraryDeps, folder?: string) {
 }
 
 export async function importFile(deps: LibraryDeps) {
-  const path = await openDialog({ title: "Import HubTerm sessions", filters: [{ name: "HubTerm sessions", extensions: ["json"] }] });
-  if (typeof path !== "string") return;
   let incoming: Lib;
+  let warnings: string[] = [];
   try {
-    incoming = await invoke<Lib>("library_read_file", { path });
+    const picked = await invoke<{ library: Lib; warnings: string[] } | null>("library_import_pick");
+    if (!picked) return;
+    incoming = picked.library;
+    warnings = picked.warnings;
   } catch (e) {
     return toast(errText(e), "error");
   }
@@ -221,6 +220,7 @@ export async function importFile(deps: LibraryDeps) {
     "merge",
   );
   const body = el("div");
+  for (const w of warnings) body.appendChild(el("div", "warn-text", "⚠ " + w));
   body.append(el("p", "", `The file has ${incoming.sessions.length} session(s) and ${incoming.tunnels.length} tunnel(s). You have ${current.sessions.length} now.`), field("How", mode), el("div", "note", "A backup of your current sessions is made first either way (Restore a backup… to undo)."));
   modal(
     "Import sessions",

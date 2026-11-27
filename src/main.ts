@@ -37,6 +37,7 @@ interface SessionConfig {
   startup_command: string | null;
   local_shell: string | null;
   icon?: unknown;
+  agent_key?: string | null;
 }
 interface Library {
   folders: string[];
@@ -214,7 +215,9 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
   const search = new SearchAddon();
   term.loadAddon(fit);
   term.loadAddon(search);
-  term.loadAddon(new WebLinksAddon());
+  // Links: web addresses only, shown before opening, and opened in the default browser.
+  term.loadAddon(new WebLinksAddon((_e, uri) => void openLink(uri)));
+  term.options.linkHandler = { activate: (_e, uri) => void openLink(uri), allowNonHttpProtocols: false };
 
   const pane: Pane = { backendId, cfgId, title, term, fit, search, el: elp, alive: true, ready: false, autoSwitched: false, secrets, decoder: new TextDecoder() };
 
@@ -435,6 +438,61 @@ function showShiftSelectTip() {
   toast("This program is using the mouse — hold Shift while dragging to select text.");
 }
 
+// ------------------------------------------------------------ host keys & links
+
+interface HostKeyPrompt {
+  id: string;
+  host: string;
+  port: number;
+  fingerprint: string;
+  algorithm: string;
+  expected: string | null;
+}
+
+/** Like PuTTY: show a server's key the first time (or when it changes) and let the person decide. */
+function askHostKey(p: HostKeyPrompt) {
+  const where = `${p.host}${p.port !== 22 ? ":" + p.port : ""}`;
+  const body = el("div", "hostkey");
+  if (p.expected) {
+    body.append(
+      el("div", "hk-warn", `⚠ The identity of ${where} has CHANGED since you last connected.`),
+      el("p", "", "This happens after a server is reinstalled or its SSH keys are regenerated — or if someone is intercepting the connection. If you didn't expect a change, cancel and check with whoever runs the server."),
+      el("div", "dim", "Previously saved key"),
+      el("code", "hk-fp old", p.expected),
+      el("div", "dim", "Key the server sent now"),
+      el("code", "hk-fp", p.fingerprint),
+    );
+  } else {
+    body.append(
+      el("p", "", `This is the first connection to ${where}. Its identity (host key) is:`),
+      el("code", "hk-fp", `${p.algorithm}  ${p.fingerprint}`),
+      el("p", "dim", "If you can, compare it with the server's own key (on the server: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). Once trusted, HubTerm will warn you if it ever changes."),
+    );
+  }
+  let answered = false;
+  const answer = (trust: boolean) => {
+    if (answered) return;
+    answered = true;
+    void invoke("host_key_answer", { promptId: p.id, trust });
+  };
+  modal(p.expected ? "Server key changed" : `Trust ${where}?`, body, () => (answer(true), true), p.expected ? "Trust the new key" : "Trust and connect", () => answer(false));
+  if (p.expected) (document.querySelector(".backdrop:last-child .actions button:not(.primary)") as HTMLButtonElement | null)?.focus();
+}
+
+/** Opens http(s) links from terminal output in the default browser, after showing the real address. */
+async function openLink(uri: string) {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return toast("Only web links (http/https) can be opened from the terminal", "error");
+  const body = el("div", "confirm-text");
+  body.append(el("p", "", "Open this address in your browser?"), el("code", "hk-fp", url.href));
+  modal("Open link", body, () => (void invoke("open_link", { url: url.href }).catch((e) => toast(errText(e), "error")), true), "Open");
+}
+
 // ------------------------------------------------------------ saving output
 
 /**
@@ -463,11 +521,9 @@ async function saveOutput(pane: Pane) {
   const pad = (n: number) => String(n).padStart(2, "0");
   const when = `${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())}_${pad(stamp.getHours())}${pad(stamp.getMinutes())}`;
   const safe = pane.title.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").trim() || "terminal";
-  const { save } = await import("@tauri-apps/plugin-dialog");
-  const path = await save({ title: "Save terminal output", defaultPath: `${safe}_${when}.txt`, filters: [{ name: "Text file", extensions: ["txt", "log"] }] });
-  if (!path) return;
   try {
-    await invoke("write_text_file", { path, contents: text });
+    const path = await invoke<string | null>("save_text_file", { defaultName: `${safe}_${when}.txt`, contents: text });
+    if (!path) return;
     const n = text.split("\r\n").length - 1;
     toast(`Saved ${n} line${n === 1 ? "" : "s"} to ${path}`);
   } catch (e) {
@@ -889,21 +945,23 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const sourceRow = el("div", "pair");
   sourceRow.append(source, bwLabel, bwPick);
   const agentNote = el("div", "note", "Uses keys from a running SSH agent — e.g. Bitwarden desktop with its SSH agent turned on. Bitwarden asks you to approve each login.");
+  const agentKey = inp(c.agent_key ?? "", "text", "optional: key name or SHA256:… fingerprint");
+  agentKey.title = "Offer only this key to the server (its comment/name in Bitwarden, or its fingerprint). Empty = try every key.";
+  const agentKeyField = field("Only this key", agentKey);
   const key = inp(c.key_path ?? "", "text", String.raw`C:\Users\you\.ssh\id_ed25519`);
   const keyRow = el("div", "pair");
   const browse = el("button", "", "Browse…");
   browse.type = "button";
   browse.addEventListener("click", async () => {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ title: "Choose private key (OpenSSH, PEM or PuTTY .ppk)", defaultPath: key.value || undefined });
-    if (typeof picked === "string") key.value = picked;
+    const picked = await invoke<string | null>("key_file_pick").catch(() => null);
+    if (picked) key.value = picked;
   });
   keyRow.append(key, browse);
   const jump = sel([["", "None"], ...library.sessions.filter((s) => s.kind === "ssh" && s.id !== c.id).map((s) => [s.id, s.name] as [string, string])], c.jump_host_id ?? "");
   const startup = inp(c.startup_command ?? "", "text", "run after login (optional)");
   const shellSel = sel(shells.map((s) => [s.id, s.name] as [string, string]), c.local_shell ?? shells[0]?.id ?? "");
   const sourceField = field("Password from", sourceRow);
-  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), sourceField, agentNote, field("Jump host", jump), field("Startup cmd", startup)];
+  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), sourceField, agentNote, agentKeyField, field("Jump host", jump), field("Startup cmd", startup)];
   const localRows = [field("Shell", shellSel)];
   body.append(field("Type", kind), field("Name", name), field("Icon", iconRow), field("Folder", folderIn), ...sshRows, ...localRows);
   const showIcon = () => {
@@ -926,6 +984,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
       sshRows[4].style.display = auth.value === "key" ? "" : "none";
       sourceField.style.display = auth.value === "agent" ? "none" : "";
       agentNote.style.display = auth.value === "agent" ? "" : "none";
+      agentKeyField.style.display = auth.value === "agent" ? "" : "none";
       (sourceField.firstChild as HTMLElement).textContent = auth.value === "key" ? "Passphrase from" : "Password from";
       bwLabel.style.display = bwPick.style.display = source.value === "bitwarden" ? "" : "none";
     }
@@ -957,6 +1016,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
     c.startup_command = startup.value.trim() || null;
     c.local_shell = shellSel.value || null;
     c.icon = icon ?? null;
+    c.agent_key = c.auth === "agent" && agentKey.value.trim() ? agentKey.value.trim() : null;
     c.name = name.value.trim() || (c.kind === "ssh" ? `${c.username ? c.username + "@" : ""}${c.host}` : "Local shell");
     if (c.kind === "ssh" && (!c.host || !c.username)) {
       toast("Host and user are required for SSH", "error");
@@ -1334,6 +1394,7 @@ async function boot() {
     if (focusedPane === pane) syncSftp();
   });
   await listen<TransferEvent>("sftp-transfer", (ev) => sftp.onTransfer(ev.payload));
+  await listen<HostKeyPrompt>("host-key-prompt", (ev) => askHostKey(ev.payload));
   await listen<TunnelStatus>("tunnel-status", (ev) => {
     const st = ev.payload;
     if (st.state === "running" || st.state === "reconnecting" || st.state === "starting") runningTunnels.add(st.id);
@@ -1434,4 +1495,5 @@ async function boot() {
   renderTabs();
 }
 
+window.open = () => null;
 void boot();

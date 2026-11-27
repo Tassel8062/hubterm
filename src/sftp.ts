@@ -1,6 +1,5 @@
 // SFTP file browser shown in the left sidebar for the focused SSH session.
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { settings, updateSettings } from "./settings";
 import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast, copyText } from "./ui";
 
@@ -490,14 +489,14 @@ export class SftpPanel {
   }
 
   private async downloadTo(entries: RemoteEntry[]) {
-    const dir = await openDialog({ directory: true, title: "Download to folder" });
-    if (typeof dir === "string") await this.download(entries, dir);
+    const dir = await invoke<string | null>("pick_folder", { title: "Download to folder", remember: false }).catch(() => null);
+    if (dir) await this.download(entries, dir);
   }
 
   private async pickUpload(folder: boolean) {
-    const picked = await openDialog({ multiple: !folder, directory: folder, title: folder ? "Upload folder" : "Upload files" });
-    if (!picked) return;
-    await this.upload(Array.isArray(picked) ? picked : [picked], this.view()?.cwd ?? null);
+    const picked = await invoke<string[]>("upload_pick", { folder }).catch(() => [] as string[]);
+    if (!picked.length) return;
+    await this.upload(picked, this.view()?.cwd ?? null);
   }
 
   async upload(localPaths: string[], remoteDir: string | null) {

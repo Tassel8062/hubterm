@@ -1,6 +1,5 @@
 // Session icons: Material Design Icons (the set Home Assistant uses) or your own picture.
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { SUGGESTED_ICONS } from "./icon-suggestions";
 import { el, errText, modal, toast } from "./ui";
 
@@ -157,10 +156,10 @@ export function pickIcon(current: unknown): Promise<SessionIcon | null | undefin
       colors.appendChild(sw);
     }
     imageBtn.addEventListener("click", async () => {
-      const path = await openDialog({ title: "Choose a picture", filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"] }] });
-      if (typeof path !== "string") return;
       try {
-        const data = await shrinkImage(await invoke<string>("read_image_file", { path }));
+        const picked = await invoke<string | null>("icon_image_pick");
+        if (!picked) return;
+        const data = await shrinkImage(picked);
         chosen = { kind: "image", data };
         showPreview();
       } catch (e) {

@@ -1,10 +1,10 @@
 // SSH key tool tab: generate / open / convert keys, save them, install on a server.
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { el, errText, field, inp, modal, sel, toast, copyText } from "./ui";
 
+/** A key held by the backend; the private part never reaches the UI. */
 export interface KeyInfo {
-  private_openssh: string;
+  id: string;
   public_openssh: string;
   fingerprint: string;
   algorithm: string;
@@ -33,7 +33,6 @@ export class KeysView {
   private savedPath: string | null = null;
   private loadedFrom: string | null = null;
   private result = el("div", "key-result");
-  private defaults: [string, string] = ["", "me@pc"];
   private kind = sel(KINDS, "ed25519");
   private comment = inp("", "text");
   private pass1 = inp("", "password", "optional, recommended");
@@ -56,10 +55,9 @@ export class KeysView {
     loadBtn.addEventListener("click", () => void this.load());
 
     this.root.append(head, form, this.result);
-    void invoke<[string, string]>("key_defaults")
-      .then((d) => {
-        this.defaults = d;
-        if (!this.comment.value) this.comment.value = d[1];
+    void invoke<string>("key_defaults")
+      .then((comment) => {
+        if (!this.comment.value) this.comment.value = comment;
       })
       .catch(() => {});
     this.renderResult();
@@ -82,9 +80,9 @@ export class KeysView {
   }
 
   private async load() {
-    const path = await openDialog({ title: "Open private key", defaultPath: this.defaults[0] || undefined, filters: [{ name: "Private keys", extensions: ["*", "ppk", "pem", "key"] }] });
-    if (typeof path !== "string") return;
-    const tryLoad = async (pass: string | null) => invoke<KeyInfo>("key_load", { path, passphrase: pass, newPassphrase: pass });
+    const path = await invoke<string | null>("key_file_pick").catch((e) => (toast(errText(e), "error"), null));
+    if (!path) return;
+    const tryLoad = async (pass: string | null) => invoke<KeyInfo>("key_load", { path, passphrase: pass });
     try {
       this.key = await tryLoad(null);
     } catch (e) {
@@ -174,13 +172,11 @@ export class KeysView {
   private async save() {
     const k = this.key;
     if (!k) return;
-    const sep = this.defaults[0].includes("\\") ? "\\" : "/";
     const base = "id_" + (k.algorithm.startsWith("ED") ? "ed25519" : k.algorithm.startsWith("RSA") ? "rsa" : "ecdsa");
-    const path = await saveDialog({ title: "Save private key", defaultPath: this.defaults[0] ? this.defaults[0] + sep + base : base });
-    if (!path) return;
     try {
-      // The Windows save dialog already asked about replacing an existing file.
-      await invoke("key_save", { info: k, path, overwrite: true });
+      // The backend shows the Save dialog and writes the files itself.
+      const path = await invoke<string | null>("key_save", { keyId: k.id, defaultName: base });
+      if (!path) return;
       this.savedPath = path;
       toast(`Saved ${path} and ${path}.pub`);
       this.loadedFrom = null;

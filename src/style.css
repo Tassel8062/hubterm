@@ -276,3 +276,12 @@ body.alt-held .menu-top u, .menu-top.open u { text-decoration: underline; }
 .about p { margin: 8px 0; }
 .pane-actions { display: flex; gap: 2px; }
 .pane-head .save { cursor: pointer; padding: 0 5px; } .pane-head .save:hover { color: var(--accent); }
+.warn-text { color: var(--warn); font-size: 12px; margin: 4px 0; }
+.hostkey p { line-height: 1.45; margin: 8px 0; }
+.hk-warn { color: var(--danger); font-weight: 600; margin-bottom: 6px; }
+.hk-fp { display: block; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; margin: 4px 0 8px; word-break: break-all; }
+.hk-fp.old { opacity: .7; text-decoration: line-through; }
+.set-section h4 { margin: 14px 0 4px; font-size: 13px; }
+.known-hosts { display: flex; flex-direction: column; gap: 4px; }
+.kh-row { display: grid; grid-template-columns: minmax(120px, auto) 1fr auto; gap: 10px; align-items: center; font-size: 12px; }
+.kh-row code { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

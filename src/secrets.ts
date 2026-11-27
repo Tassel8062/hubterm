@@ -1,3 +1,4 @@
+import { settings } from "./settings";
 // Getting passwords / key passphrases for a connection: cache (memory only), Bitwarden, or ask.
 import { invoke } from "@tauri-apps/api/core";
 import { el, errText, field, inp, modal, toast } from "./ui";
@@ -35,9 +36,21 @@ export function setSecretHooks(h: typeof hooks) {
 // --------------------------------------------------------------- memory cache
 
 /** Secrets that worked, kept only in memory until HubTerm closes. */
-const cache = new Map<string, string>();
+const cache = new Map<string, { value: string; until: number }>();
 export function rememberSecrets(secrets: Record<string, string>) {
-  for (const [id, v] of Object.entries(secrets)) if (v) cache.set(id, v);
+  const mode = settings().rememberSecrets;
+  if (mode === "never") return;
+  const until = mode === "15m" ? Date.now() + 15 * 60_000 : Infinity;
+  for (const [id, v] of Object.entries(secrets)) if (v) cache.set(id, { value: v, until });
+}
+function cachedSecret(id: string): string | undefined {
+  const c = cache.get(id);
+  if (!c) return undefined;
+  if (Date.now() > c.until || settings().rememberSecrets === "never") {
+    cache.delete(id);
+    return undefined;
+  }
+  return c.value;
 }
 export function forgetSecrets(ids: string[]) {
   for (const id of ids) cache.delete(id);
@@ -210,7 +223,7 @@ export async function resolveSecrets(chain: SecretCfg[]): Promise<Record<string,
   const ask: SecretCfg[] = [];
   for (const c of chain) {
     if (c.auth === "agent") continue;
-    const cached = cache.get(c.id);
+    const cached = cachedSecret(c.id);
     if (cached !== undefined) {
       out[c.id] = cached;
       continue;
