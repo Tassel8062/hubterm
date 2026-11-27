@@ -357,6 +357,12 @@ fn read_image_file(path: String) -> Result<String, String> {
     Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
 }
 
+/// Saves text the user chose to export (e.g. terminal output) to a path picked in a save dialog.
+#[tauri::command]
+fn write_text_file(path: String, contents: String) -> Result<(), String> {
+    std::fs::write(&path, contents.as_bytes()).map_err(err)
+}
+
 #[tauri::command]
 fn forget_host(state: State<AppState>, host: String, port: u16) {
     state.manager.known_hosts().forget(&host, port);
@@ -417,7 +423,8 @@ pub fn run() {
             moba_parse,
             settings_get,
             settings_save,
-            read_image_file
+            read_image_file,
+            write_text_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running HubTerm");

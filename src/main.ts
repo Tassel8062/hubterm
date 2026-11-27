@@ -177,7 +177,7 @@ function sessionLabel(cfgId: string | null): string {
 
 function createPane(tab: Tab, backendId: string, title: string, cfgId: string | null, secrets: Record<string, string>): Pane {
   const elp = el("div", "pane");
-  elp.innerHTML = `<div class="pane-head"><span class="pane-title"></span><span class="x" title="Close pane">✕</span></div><div class="term"></div>`;
+  elp.innerHTML = `<div class="pane-head"><span class="pane-title"></span><span class="pane-actions"><span class="save" title="Save output to a text file (Ctrl+Shift+S)">⤓</span><span class="x" title="Close pane">✕</span></span></div><div class="term"></div>`;
   (elp.querySelector(".pane-title") as HTMLElement).textContent = title;
 
   const st = settings();
@@ -225,7 +225,7 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
       return false;
     }
     // Let app-level shortcuts through to the window handler.
-    if (mod && e.shiftKey && ["t", "n", "d", "w", "b", "q"].includes(e.key.toLowerCase())) return false;
+    if (mod && e.shiftKey && ["t", "n", "d", "w", "b", "q", "s"].includes(e.key.toLowerCase())) return false;
     // App shortcuts that aren't Ctrl+letter, so shells/tmux keep their keys.
     if (mod && !e.shiftKey && [",", "=", "+", "-", "0"].includes(e.key)) return false;
     if (e.key === "F11") return false;
@@ -245,6 +245,7 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
   });
   elp.addEventListener("mousedown", () => setFocus(pane));
   (elp.querySelector(".x") as HTMLElement).addEventListener("click", () => closePane(tab, pane));
+  (elp.querySelector(".save") as HTMLElement).addEventListener("click", () => void saveOutput(pane));
 
   new ResizeObserver(() => {
     if (elp.offsetWidth > 0) {
@@ -403,12 +404,68 @@ function renderTabs() {
     tabEl.title = t.editor ? t.editor.path : tabTitle(t);
     tabEl.addEventListener("click", () => activate(t));
     tabEl.addEventListener("auxclick", (e) => e.button === 1 && void closeTab(t));
+    tabEl.addEventListener("contextmenu", (e) => tabMenu(e, t));
     x.addEventListener("click", (e) => {
       e.stopPropagation();
       void closeTab(t);
     });
     bar.appendChild(tabEl);
   }
+}
+
+// ------------------------------------------------------------ saving output
+
+/**
+ * Everything in a terminal's history and screen as plain text: colours and other escape codes are
+ * already gone, and lines the terminal wrapped because they were too wide are joined back up.
+ */
+function terminalText(term: Terminal): string {
+  const buf = term.buffer.active;
+  const lines: string[] = [];
+  for (let i = 0; i < buf.length; i++) {
+    const line = buf.getLine(i);
+    if (!line) continue;
+    const nextWrapped = buf.getLine(i + 1)?.isWrapped ?? false;
+    // Keep trailing spaces when the line continues on the next row, so words aren't glued together.
+    const text = line.translateToString(!nextWrapped);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+  return lines.map((l) => l.replace(/\s+$/, "")).join("\r\n") + "\r\n";
+}
+
+async function saveOutput(pane: Pane) {
+  const text = terminalText(pane.term);
+  const stamp = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const when = `${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())}_${pad(stamp.getHours())}${pad(stamp.getMinutes())}`;
+  const safe = pane.title.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").trim() || "terminal";
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const path = await save({ title: "Save terminal output", defaultPath: `${safe}_${when}.txt`, filters: [{ name: "Text file", extensions: ["txt", "log"] }] });
+  if (!path) return;
+  try {
+    await invoke("write_text_file", { path, contents: text });
+    const n = text.split("\r\n").length - 1;
+    toast(`Saved ${n} line${n === 1 ? "" : "s"} to ${path}`);
+  } catch (e) {
+    toast("Couldn't save: " + errText(e), "error");
+  }
+}
+
+function tabMenu(e: MouseEvent, t: Tab) {
+  const pane = t.panes.includes(focusedPane as Pane) ? (focusedPane as Pane) : t.panes[0];
+  const cfg = library.sessions.find((x) => x.id === pane?.cfgId);
+  contextMenu(e, [
+    { label: "Save output to text file…", disabled: !pane, run: () => pane && void saveOutput(pane) },
+    { label: "Copy all output", disabled: !pane, run: () => pane && void navigator.clipboard.writeText(terminalText(pane.term)).then(() => toast("Output copied")) },
+    { label: "Clear scrollback", disabled: !pane, run: () => pane?.term.clear() },
+    "-",
+    { label: "Open another tab of this session", disabled: !cfg, run: () => cfg && void openSession(cfg) },
+    { label: "Split", disabled: !pane, run: () => (activate(t), void splitActive()) },
+    "-",
+    { label: "Close tab", run: () => void closeTab(t) },
+  ]);
 }
 
 // --------------------------------------------------------------- editor tabs
@@ -1034,6 +1091,7 @@ function showShortcuts() {
     ["Ctrl+C (with a selection) or Ctrl+Shift+C", "Copy"],
     ["Ctrl+V, Ctrl+Shift+V or right-click", "Paste"],
     ["Ctrl+Shift+F", "Find in terminal"],
+    ["Ctrl+Shift+S", "Save terminal output to a text file"],
     ["Ctrl+= / Ctrl+- / Ctrl+0", "Bigger / smaller / normal text"],
     ["Ctrl+Shift+B", "Show or hide the sidebar"],
     ["Ctrl+,", "Settings"],
@@ -1099,6 +1157,9 @@ function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
         "-",
         { label: "Find in terminal…", shortcut: "Ctrl+Shift+F", disabled: noTerm, run: () => focusedPane && openSearch(focusedPane) },
         { label: "Clear scrollback", disabled: noTerm, run: () => focusedTerm()?.clear() },
+        "-",
+        { label: "Save output to text file…", shortcut: "Ctrl+Shift+S", disabled: noTerm, run: () => focusedPane && void saveOutput(focusedPane) },
+        { label: "Copy all output", disabled: noTerm, run: () => focusedPane && void navigator.clipboard.writeText(terminalText(focusedPane.term)).then(() => toast("Output copied")) },
       ],
     },
     {
@@ -1322,6 +1383,7 @@ async function boot() {
     else if (k === "w" && activeTab) (e.preventDefault(), void closeTab(activeTab));
     else if (k === "b") (e.preventDefault(), toggleSidebar());
     else if (k === "q") (e.preventDefault(), $("#quick-input").focus());
+    else if (k === "s" && focusedTerm() && focusedPane) (e.preventDefault(), void saveOutput(focusedPane));
   });
   window.addEventListener("contextmenu", (e) => {
     if ((e.target as HTMLElement).closest(".term")) {

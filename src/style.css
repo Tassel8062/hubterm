@@ -274,3 +274,5 @@ body.alt-held .menu-top u, .menu-top.open u { text-decoration: underline; }
 .shortcuts kbd { font-size: 11px; white-space: nowrap; justify-self: start; }
 .about { text-align: center; } .about-name { font-size: 22px; font-weight: 600; color: var(--accent); }
 .about p { margin: 8px 0; }
+.pane-actions { display: flex; gap: 2px; }
+.pane-head .save { cursor: pointer; padding: 0 5px; } .pane-head .save:hover { color: var(--accent); }
