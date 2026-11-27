@@ -72,17 +72,31 @@ fn safe_local_name(name: &str) -> Result<String> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         bail!("refusing unsafe remote file name {name:?}");
     }
-    // Characters Windows doesn't allow in file names.
+    // Characters Windows doesn't allow in file names; ':' would also create an alternate data stream.
+    // Bidi/format characters are dropped so a name like "invoice\u{202E}txt.exe" can't pose as a .txt.
     let cleaned: String = name
         .chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c })
+        .filter(|c| !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF | 0x061C))
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32 || c as u32 == 0x7f { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    let mut cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() {
         bail!("refusing unsafe remote file name {name:?}");
     }
+    // Reserved device names (CON, NUL, COM1, LPT¹…) can't be normal files on Windows, even with an extension.
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.chars().nth(3).is_some_and(|d| d.is_ascii_digit() || matches!(d, '¹' | '²' | '³')));
+    if reserved {
+        cleaned.insert(0, '_');
+    }
     Ok(cleaned)
 }
+
+/// Folder depth limit for recursive operations, so a server can't make us recurse forever.
+const MAX_DEPTH: u32 = 64;
 
 pub async fn home(sftp: &SftpSession) -> Result<String> {
     Ok(sftp.canonicalize(".").await?)
@@ -118,10 +132,18 @@ pub async fn read_for_edit(sftp: &SftpSession, path: &str) -> Result<String> {
     if meta.is_dir() {
         bail!("{path} is a folder");
     }
+    let too_big = || anyhow!("file is larger than {} MB — download it instead", MAX_EDIT_BYTES / 1024 / 1024);
     if meta.size.unwrap_or(0) > MAX_EDIT_BYTES {
-        bail!("file is larger than {} MB — download it instead", MAX_EDIT_BYTES / 1024 / 1024);
+        return Err(too_big());
     }
-    let bytes = sftp.read(path).await.with_context(|| format!("cannot read {path}"))?;
+    // Don't trust the reported size: read at most the limit (+1 byte to notice if there's more).
+    let mut f = sftp.open(path).await.with_context(|| format!("cannot read {path}"))?;
+    let mut bytes = Vec::new();
+    (&mut f).take(MAX_EDIT_BYTES + 1).read_to_end(&mut bytes).await.with_context(|| format!("cannot read {path}"))?;
+    let _ = f.shutdown().await;
+    if bytes.len() as u64 > MAX_EDIT_BYTES {
+        return Err(too_big());
+    }
     if bytes.iter().take(8192).any(|b| *b == 0) {
         bail!("this looks like a binary file — download it instead");
     }
@@ -142,7 +164,14 @@ pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<()> {
 
 /// Deletes a file, or a folder and everything in it.
 pub fn remove<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    remove_at(sftp, path, 0)
+}
+
+fn remove_at<'a>(sftp: &'a SftpSession, path: &'a str, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > MAX_DEPTH {
+            bail!("folders nested too deeply under {path}");
+        }
         let p = path.trim_end_matches('/');
         if p.is_empty() || p == "/" {
             bail!("refusing to delete /");
@@ -153,7 +182,7 @@ pub fn remove<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn
                 if entry.is_link {
                     sftp.remove_file(entry.path.as_str()).await?; // remove the link, never follow it
                 } else {
-                    remove(sftp, &entry.path).await?;
+                    remove_at(sftp, &entry.path, depth + 1).await?;
                 }
             }
             sftp.remove_dir(path).await.with_context(|| format!("cannot delete folder {path}"))
@@ -194,19 +223,26 @@ impl<'a> Progress<'a> {
     }
 }
 
-/// Total size of a remote file or folder (recursive).
+/// Total size of a remote file or folder (recursive, depth-limited).
 fn remote_size<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+    remote_size_at(sftp, path, 0)
+}
+
+fn remote_size_at<'a>(sftp: &'a SftpSession, path: &'a str, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > MAX_DEPTH {
+            bail!("folders nested too deeply under {path}");
+        }
         let meta = sftp.metadata(path).await?;
         if !meta.is_dir() {
             return Ok(meta.size.unwrap_or(0));
         }
-        let mut total = 0;
+        let mut total = 0u64;
         for e in list(sftp, path).await? {
             if e.is_link && e.is_dir {
                 continue; // don't follow folder links (could loop)
             }
-            total += if e.is_dir { remote_size(sftp, &e.path).await? } else { e.size };
+            total = total.saturating_add(if e.is_dir { remote_size_at(sftp, &e.path, depth + 1).await? } else { e.size });
         }
         Ok(total)
     })
@@ -247,26 +283,36 @@ pub async fn download(sftp: &SftpSession, remote: &str, local_dir: &Path, progre
     let target = unique_local_path(local_dir, &name);
     progress.ev.local_path = target.to_string_lossy().into_owned();
     progress.ev.total_bytes = remote_size(sftp, remote).await.unwrap_or(0);
-    download_into(sftp, remote, &target, progress).await?;
+    download_into(sftp, remote, &target, progress, 0).await?;
     Ok(target)
 }
 
-fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, progress: &'a mut Progress<'_>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, progress: &'a mut Progress<'_>, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > MAX_DEPTH {
+            bail!("folders nested too deeply under {remote}");
+        }
         let meta = sftp.metadata(remote).await.with_context(|| format!("cannot open {remote}"))?;
         if meta.is_dir() {
-            std::fs::create_dir_all(target)?;
+            std::fs::create_dir(target).with_context(|| format!("cannot create {}", target.display()))?;
             for e in list(sftp, remote).await? {
                 if e.is_link && e.is_dir {
                     continue;
                 }
-                let child = target.join(safe_local_name(&e.name)?);
-                download_into(sftp, &e.path, &child, progress).await?;
+                // Names that clash after cleaning, or only differ by case on Windows, get " (1)" etc.
+                let child = unique_local_path(target, &safe_local_name(&e.name)?);
+                download_into(sftp, &e.path, &child, progress, depth + 1).await?;
             }
             return Ok(());
         }
         let mut src = sftp.open(remote).await.with_context(|| format!("cannot read {remote}"))?;
-        let mut dst = tokio::fs::File::create(target).await.with_context(|| format!("cannot write {}", target.display()))?;
+        // create_new: never overwrite a file that appeared in the meantime.
+        let mut dst = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .await
+            .with_context(|| format!("cannot write {}", target.display()))?;
         let mut buf = vec![0u8; CHUNK];
         let result: Result<()> = async {
             loop {
@@ -362,6 +408,14 @@ mod tests {
         assert!(safe_local_name("a\\b").is_err());
         assert_eq!(safe_local_name("log:1?.txt").unwrap(), "log_1_.txt");
         assert!(safe_local_name("...").is_err());
+        assert_eq!(safe_local_name("NUL").unwrap(), "_NUL");
+        assert_eq!(safe_local_name("con.txt").unwrap(), "_con.txt");
+        assert_eq!(safe_local_name("COM1.log").unwrap(), "_COM1.log");
+        assert_eq!(safe_local_name("LPT¹").unwrap(), "_LPT¹");
+        assert_eq!(safe_local_name("console.txt").unwrap(), "console.txt");
+        assert_eq!(safe_local_name("COM10").unwrap(), "COM10");
+        assert_eq!(safe_local_name("invoice\u{202E}txt.exe").unwrap(), "invoicetxt.exe");
+        assert_eq!(safe_local_name("a\u{7f}b").unwrap(), "a_b");
     }
 
     #[test]

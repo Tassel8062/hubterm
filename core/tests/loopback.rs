@@ -812,8 +812,117 @@ async fn ssh_agent_login() {
     assert!(sink.inner.text(&id).contains("Auth: SSH agent"));
     m.close(&id);
 
+    // Limited to one key: the right one works, the other one alone fails.
+    let mut only_good = lib.sessions[0].clone();
+    only_good.agent_key = Some(good.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string());
+    let lib_good = Library { folders: vec![], sessions: vec![only_good.clone()], tunnels: vec![] };
+    let id = m.open_ssh(lib_good, "s1", HashMap::new(), 80, 24).unwrap();
+    sink.wait_ready(&id).await;
+    m.close(&id);
+    let mut only_other = only_good;
+    only_other.agent_key = Some(other.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string());
+    let id = m.open_ssh(Library { folders: vec![], sessions: vec![only_other], tunnels: vec![] }, "s1", HashMap::new(), 80, 24).unwrap();
+    assert!(sink.inner.wait_for(&id, "didn't accept any").await, "{}", sink.inner.text(&id));
+
     // Agent has keys, but none authorised -> helpful message.
     std::fs::write(remote.join(".ssh/authorized_keys"), "").unwrap();
     let id = m.open_ssh(lib, "s1", HashMap::new(), 80, 24).unwrap();
     assert!(sink.inner.wait_for(&id, "didn't accept any of the 2 key(s)").await, "{}", sink.inner.text(&id));
+}
+
+// ------------------------------------------------------------- host key prompt
+
+#[derive(Default)]
+struct PromptSink {
+    inner: Collect,
+    prompts: Mutex<Vec<hubterm_core::HostKeyPrompt>>,
+    ready: Mutex<Vec<String>>,
+}
+impl Sink for PromptSink {
+    fn data(&self, id: &str, b: &[u8]) {
+        self.inner.data(id, b)
+    }
+    fn closed(&self, id: &str, r: Option<String>) {
+        self.inner.closed(id, r)
+    }
+    fn ready(&self, id: &str) {
+        self.ready.lock().unwrap().push(id.into());
+    }
+    fn host_key_prompt(&self, p: &hubterm_core::HostKeyPrompt) -> bool {
+        self.prompts.lock().unwrap().push(p.clone());
+        true
+    }
+}
+impl PromptSink {
+    async fn next_prompt(&self, n: usize) -> hubterm_core::HostKeyPrompt {
+        for _ in 0..200 {
+            if let Some(p) = self.prompts.lock().unwrap().get(n) {
+                return p.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no host key prompt");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_key_prompt_accept_reject_and_changed() {
+    let port = start_server().await;
+    let sink = Arc::new(PromptSink::default());
+    let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-hk").join("kh.json"))));
+    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)], tunnels: vec![] };
+    let pw = || HashMap::from([("s1".to_string(), "secret".to_string())]);
+
+    // 1. Declining a new key: no connection, nothing saved.
+    let id = m.open_ssh(lib.clone(), "s1", pw(), 80, 24).unwrap();
+    let p = sink.next_prompt(0).await;
+    assert_eq!((p.host.as_str(), p.port, p.expected.is_none()), ("127.0.0.1", port, true));
+    assert!(p.fingerprint.starts_with("SHA256:") && p.algorithm == "ssh-ed25519", "{p:?}");
+    m.answer_host_key(&p.id, false);
+    assert!(sink.inner.wait_for(&id, "didn't trust the host key").await, "{}", sink.inner.text(&id));
+    assert!(m.known_hosts().list().is_empty());
+
+    // 2. Accepting: connects and saves the key; the next login doesn't ask.
+    let id = m.open_ssh(lib.clone(), "s1", pw(), 80, 24).unwrap();
+    let p = sink.next_prompt(1).await;
+    m.answer_host_key(&p.id, true);
+    assert!(sink.inner.wait_for(&id, "welcome-from-test-server").await);
+    assert_eq!(m.known_hosts().list()[0].fingerprint, p.fingerprint);
+    let id = m.open_ssh(lib.clone(), "s1", pw(), 80, 24).unwrap();
+    assert!(sink.inner.wait_for(&id, "welcome-from-test-server").await);
+    assert_eq!(sink.prompts.lock().unwrap().len(), 2, "known key: no prompt");
+
+    // 3. Changed key: prompt shows the old fingerprint; accepting replaces it.
+    m.known_hosts().remember("127.0.0.1", port, "SHA256:old-key");
+    let id = m.open_ssh(lib, "s1", pw(), 80, 24).unwrap();
+    let p = sink.next_prompt(2).await;
+    assert_eq!(p.expected.as_deref(), Some("SHA256:old-key"));
+    m.answer_host_key(&p.id, true);
+    assert!(sink.inner.wait_for(&id, "welcome-from-test-server").await);
+    assert!(sink.inner.text(&id).contains("Replaced the saved host key"));
+    assert_eq!(m.known_hosts().list()[0].fingerprint, p.fingerprint);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_download_names_that_clash_on_windows() {
+    let remote = tmpdir("remote-names");
+    std::fs::create_dir(remote.join("logs")).unwrap();
+    std::fs::write(remote.join("logs/a:b"), b"colon").unwrap();
+    std::fs::write(remote.join("logs/a_b"), b"underscore").unwrap();
+    std::fs::write(remote.join("logs/NUL"), b"device").unwrap();
+    let port = start_server_at(remote.clone()).await;
+    let sink = Arc::new(TransferSink::default());
+    let m = Manager::new(sink.clone(), Arc::new(KnownHosts::load(tmpdir("cfg-n").join("kh.json"))));
+    let lib = Library { folders: vec![], sessions: vec![ssh_cfg(port)], tunnels: vec![] };
+    let id = m.open_ssh(lib, "s1", HashMap::from([("s1".into(), "secret".into())]), 80, 24).unwrap();
+    sink.wait_ready(&id).await;
+    let local = tmpdir("local-n");
+    m.sftp_download(&id, vec!["/logs".into()], local.clone()).await.unwrap();
+    let done = sink.wait_finished(1).await;
+    assert!(done[0].error.is_none(), "{:?}", done[0]);
+    let mut contents: Vec<String> = std::fs::read_dir(local.join("logs")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    contents.sort();
+    assert_eq!(contents, vec!["colon", "device", "underscore"], "all three kept, none overwritten");
+    assert!(local.join("logs/_NUL").exists());
 }

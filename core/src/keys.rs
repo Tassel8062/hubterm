@@ -91,6 +91,9 @@ pub fn load(path: &Path, passphrase: Option<&str>, new_passphrase: Option<&str>)
 /// True when the key file is protected by a passphrase (so the user must be asked for one).
 /// Unreadable or missing files return false; the login attempt then reports the real problem.
 pub fn needs_passphrase(path: &Path) -> bool {
+    if crate::grants::is_network_path(&path.to_string_lossy()) {
+        return false;
+    }
     let Ok(text) = std::fs::read_to_string(path) else { return false };
     if decode_secret_key(&text, None).is_ok() {
         return false;
@@ -121,8 +124,13 @@ pub fn save(info: &KeyInfo, path: &Path, overwrite: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Create the file empty, lock it down to this user, and only then write the secret into it.
+    std::fs::write(path, b"").with_context(|| format!("cannot write {}", path.display()))?;
+    if let Err(e) = restrict_permissions(path) {
+        let _ = std::fs::remove_file(path);
+        return Err(e.context("couldn't make the key file private to your account, so it wasn't saved"));
+    }
     std::fs::write(path, info.private_openssh.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
-    restrict_permissions(path);
     std::fs::write(&pub_path, format!("{}\n", info.public_openssh)).with_context(|| format!("cannot write {}", pub_path.display()))?;
     Ok(())
 }
@@ -134,24 +142,34 @@ pub fn public_path(path: &Path) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) {
+fn restrict_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 /// Windows OpenSSH refuses keys other users can read; limit the file to the current user.
 #[cfg(windows)]
-fn restrict_permissions(path: &Path) {
+fn restrict_permissions(path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(user) = std::env::var("USERNAME") {
-        let _ = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{user}:F"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let run = |exe: &str, args: &[&std::ffi::OsStr]| -> Result<String> {
+        let out = std::process::Command::new(format!(r"{system_root}\System32\{exe}")).args(args).creation_flags(CREATE_NO_WINDOW).output()?;
+        if !out.status.success() {
+            bail!("{exe} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // The account's SID works for local, domain and Microsoft/Entra accounts alike.
+    let who = run("whoami.exe", &["/user".as_ref(), "/fo".as_ref(), "csv".as_ref(), "/nh".as_ref()])?;
+    let sid = who.trim().rsplit(',').next().unwrap_or("").trim_matches('"').to_string();
+    if !sid.starts_with("S-1-") {
+        bail!("couldn't find your Windows account id");
     }
+    let grant = format!("*{sid}:F");
+    run("icacls.exe", &[path.as_os_str(), "/inheritance:r".as_ref(), "/grant:r".as_ref(), grant.as_ref()])?;
+    Ok(())
 }
 
 /// "type base64" — what identifies a key in authorized_keys, ignoring options and comment.
@@ -176,6 +194,10 @@ pub async fn install_public_key(sftp: &SftpSession, public_line: &str) -> Result
     let _ = sftp.set_metadata(dir.as_str(), FileAttributes { permissions: Some(0o700), ..FileAttributes::empty() }).await;
 
     let existing = if sftp.try_exists(file.as_str()).await.unwrap_or(false) {
+        let meta = sftp.metadata(file.as_str()).await.with_context(|| format!("cannot read {file}"))?;
+        if meta.size.unwrap_or(0) > 1024 * 1024 {
+            bail!("{file} is unexpectedly large (over 1 MB) — not changing it");
+        }
         String::from_utf8_lossy(&sftp.read(file.as_str()).await.with_context(|| format!("cannot read {file}"))?).into_owned()
     } else {
         String::new()

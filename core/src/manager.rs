@@ -25,7 +25,86 @@ pub trait Sink: Send + Sync + 'static {
     fn transfer(&self, _ev: &TransferEvent) {}
     /// State or traffic of a port-forwarding tunnel changed.
     fn tunnel(&self, _st: &TunnelStatus) {}
+    /// Asks the person whether to trust a server's key. Return true if a prompt was shown; the answer
+    /// then arrives through [`Manager::answer_host_key`]. Without a UI (the default), a new host is
+    /// trusted on first use and a changed key is refused.
+    fn host_key_prompt(&self, _p: &HostKeyPrompt) -> bool {
+        false
+    }
 }
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct HostKeyPrompt {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    /// "SHA256:…"
+    pub fingerprint: String,
+    /// e.g. "ssh-ed25519"
+    pub algorithm: String,
+    /// Some(old fingerprint) when the server's key differs from the one saved earlier.
+    pub expected: Option<String>,
+}
+
+/// Host-key decisions: saved keys plus the people-facing prompt for new/changed ones.
+pub struct HostKeyGate {
+    known_hosts: Arc<KnownHosts>,
+    sink: Arc<dyn Sink>,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl HostKeyGate {
+    /// How long a connection waits for the person to answer.
+    const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+    async fn verify(&self, host: &str, port: u16, key: &russh::keys::PublicKey) -> Result<Option<String>> {
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
+        let expected = match self.known_hosts.check(host, port, &fp) {
+            HostKeyCheck::Known => return Ok(None),
+            HostKeyCheck::New => None,
+            HostKeyCheck::Changed { expected } => Some(expected),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
+        let prompt = HostKeyPrompt {
+            id: id.clone(),
+            host: host.to_string(),
+            port,
+            fingerprint: fp.clone(),
+            algorithm: key.algorithm().as_str().to_string(),
+            expected: expected.clone(),
+        };
+        if !self.sink.host_key_prompt(&prompt) {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return match expected {
+                None => {
+                    self.known_hosts.remember(host, port, &fp);
+                    Ok(Some(format!("New host {host}:{port} — remembered key {fp}")))
+                }
+                Some(expected) => bail!(
+                    "HOST KEY CHANGED for {host}:{port}\n  expected {expected}\n  got      {fp}\nPossible man-in-the-middle attack. Remove the saved host key if the change is expected."
+                ),
+            };
+        }
+        let answer = tokio::time::timeout(Self::PROMPT_TIMEOUT, rx).await;
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        match answer {
+            Ok(Ok(true)) => {
+                self.known_hosts.remember(host, port, &fp);
+                Ok(Some(match expected {
+                    None => format!("Trusted new host key for {host}:{port} ({fp})"),
+                    Some(_) => format!("Replaced the saved host key for {host}:{port} with {fp}"),
+                }))
+            }
+            Ok(_) => bail!("you didn't trust the host key for {host}:{port}, so HubTerm didn't connect"),
+            Err(_) => bail!("no answer about the host key for {host}:{port} — connection cancelled"),
+        }
+    }
+}
+
+/// Most simultaneous connections one tunnel accepts.
+const MAX_TUNNEL_CONNECTIONS: u64 = 256;
 
 struct RunningTunnel {
     stop: Arc<tokio::sync::Notify>,
@@ -65,16 +144,19 @@ pub struct Manager {
     sink: Arc<dyn Sink>,
     sessions: Mutex<HashMap<String, Entry>>,
     known_hosts: Arc<KnownHosts>,
+    gate: Arc<HostKeyGate>,
     transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
     tunnels: Mutex<HashMap<String, RunningTunnel>>,
 }
 
 impl Manager {
     pub fn new(sink: Arc<dyn Sink>, known_hosts: Arc<KnownHosts>) -> Arc<Self> {
+        let gate = Arc::new(HostKeyGate { known_hosts: known_hosts.clone(), sink: sink.clone(), pending: Mutex::new(HashMap::new()) });
         Arc::new(Manager {
             sink,
             sessions: Mutex::new(HashMap::new()),
             known_hosts,
+            gate,
             transfers: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
         })
@@ -82,6 +164,13 @@ impl Manager {
 
     pub fn known_hosts(&self) -> &Arc<KnownHosts> {
         &self.known_hosts
+    }
+
+    /// The person's answer to a [`HostKeyPrompt`].
+    pub fn answer_host_key(&self, prompt_id: &str, trust: bool) {
+        if let Some(tx) = self.gate.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(prompt_id) {
+            let _ = tx.send(trust);
+        }
     }
 
     pub fn list_shells(&self) -> Vec<ShellInfo> {
@@ -151,13 +240,13 @@ impl Manager {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = unbounded_channel();
         let shared = Arc::new(SshShared::default());
-        self.sessions.lock().unwrap().insert(id.clone(), Entry::Ssh(tx, shared.clone()));
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Entry::Ssh(tx, shared.clone()));
 
         let this = self.clone();
         let sid = id.clone();
         tokio::spawn(async move {
             let result = this.run_ssh(&sid, library, cfg, secrets, cols, rows, rx, &shared).await;
-            *shared.handle.lock().unwrap() = None;
+            *shared.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some(sftp) = shared.sftp.lock().await.take() {
                 let _ = sftp.close().await;
             }
@@ -168,7 +257,7 @@ impl Manager {
                     Some(format!("{e:#}"))
                 }
             };
-            this.sessions.lock().unwrap().remove(&sid);
+            this.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
             this.sink.closed(&sid, reason);
         });
         Ok(id)
@@ -192,7 +281,7 @@ impl Manager {
     ) -> Result<()> {
         self.say(id, &format!("\x1b[90mConnecting to {}@{}:{} …\x1b[0m", cfg.username, cfg.host, cfg.port));
         let mut notes = Vec::new();
-        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.known_hosts, &mut notes, 0, None).await?);
+        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.gate, &mut notes, 0, None).await?);
         for n in &notes {
             self.say(id, &format!("\x1b[33m{n}\x1b[0m"));
         }
@@ -204,7 +293,7 @@ impl Manager {
         for line in session_card(&library, &cfg) {
             self.say(id, &line);
         }
-        *shared.handle.lock().unwrap() = Some(handle.clone());
+        *shared.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
         self.sink.ready(id);
         if let Some(cmd) = cfg.startup_command.as_deref().filter(|c| !c.trim().is_empty()) {
             channel.data(format!("{cmd}\n").as_bytes()).await?;
@@ -234,7 +323,7 @@ impl Manager {
     // --------------------------------------------------------------- common
 
     pub fn write(&self, id: &str, data: &[u8]) -> Result<()> {
-        let mut map = self.sessions.lock().unwrap();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(id) {
             Some(Entry::Local(l)) => {
                 l.writer.write_all(data)?;
@@ -249,7 +338,7 @@ impl Manager {
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
-        let mut map = self.sessions.lock().unwrap();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(id) {
             Some(Entry::Local(l)) => {
                 l.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
@@ -263,7 +352,7 @@ impl Manager {
     }
 
     pub fn close(&self, id: &str) {
-        let entry = self.sessions.lock().unwrap().remove(id);
+        let entry = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         match entry {
             Some(Entry::Local(mut l)) => {
                 let _ = l.child.kill();
@@ -279,7 +368,7 @@ impl Manager {
 
     /// Returns the SFTP session for an SSH terminal, opening it on first use.
     async fn sftp(&self, id: &str) -> Result<Arc<SftpSession>> {
-        let shared = match self.sessions.lock().unwrap().get(id) {
+        let shared = match self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
             Some(Entry::Ssh(_, shared)) => shared.clone(),
             _ => bail!("not an open SSH session"),
         };
@@ -287,7 +376,7 @@ impl Manager {
         if let Some(s) = slot.as_ref() {
             return Ok(s.clone());
         }
-        let handle = shared.handle.lock().unwrap().clone().ok_or_else(|| anyhow!("still connecting"))?;
+        let handle = shared.handle.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("still connecting"))?;
         let channel = handle.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
         let session = SftpSession::new(channel.into_stream())
@@ -327,12 +416,12 @@ impl Manager {
     fn new_transfer(&self) -> (String, Arc<AtomicBool>) {
         let tid = uuid::Uuid::new_v4().to_string();
         let flag = Arc::new(AtomicBool::new(false));
-        self.transfers.lock().unwrap().insert(tid.clone(), flag.clone());
+        self.transfers.lock().unwrap_or_else(|e| e.into_inner()).insert(tid.clone(), flag.clone());
         (tid, flag)
     }
 
     pub fn cancel_transfer(&self, transfer_id: &str) {
-        if let Some(flag) = self.transfers.lock().unwrap().get(transfer_id) {
+        if let Some(flag) = self.transfers.lock().unwrap_or_else(|e| e.into_inner()).get(transfer_id) {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -361,7 +450,7 @@ impl Manager {
                 let mut progress = Progress::new(ev, cancel, &emit);
                 let result = sftp::download(&session, &remote, &local_dir, &mut progress).await.map(|_| ());
                 progress.finish(&result);
-                this.transfers.lock().unwrap().remove(&tid);
+                this.transfers.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
             }
         });
         Ok(ids)
@@ -390,7 +479,7 @@ impl Manager {
                 let mut progress = Progress::new(ev, cancel, &emit);
                 let result = sftp::upload(&session, &local, &remote_dir, &mut progress).await.map(|_| ());
                 progress.finish(&result);
-                this.transfers.lock().unwrap().remove(&tid);
+                this.transfers.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
             }
         });
         Ok(ids)
@@ -401,11 +490,11 @@ impl Manager {
     // -------------------------------------------------------------- tunnels
 
     pub fn tunnel_statuses(&self) -> Vec<TunnelStatus> {
-        self.tunnels.lock().unwrap().values().map(|t| t.last.lock().unwrap().clone()).collect()
+        self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.last.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
     }
 
     pub fn stop_tunnel(&self, tunnel_id: &str) {
-        if let Some(t) = self.tunnels.lock().unwrap().get(tunnel_id) {
+        if let Some(t) = self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).get(tunnel_id) {
             t.stop.notify_one();
         }
     }
@@ -421,7 +510,7 @@ impl Manager {
         let stop = Arc::new(tokio::sync::Notify::new());
         let last = Arc::new(Mutex::new(TunnelStatus { id: cfg.id.clone(), state: "starting", ..Default::default() }));
         {
-            let mut map = self.tunnels.lock().unwrap();
+            let mut map = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
             if map.contains_key(&cfg.id) {
                 bail!("tunnel is already running");
             }
@@ -432,7 +521,7 @@ impl Manager {
             let stats = Arc::new(TunnelStats::default());
             let publish = |state: &'static str, msg: Option<String>, listen: Option<String>| {
                 let st = stats.snapshot(&cfg.id, state, msg, listen);
-                *last.lock().unwrap() = st.clone();
+                *last.lock().unwrap_or_else(|e| e.into_inner()) = st.clone();
                 this.sink.tunnel(&st);
             };
             let mut ever_ran = false;
@@ -457,7 +546,7 @@ impl Manager {
                     }
                 }
             }
-            this.tunnels.lock().unwrap().remove(&cfg.id);
+            this.tunnels.lock().unwrap_or_else(|e| e.into_inner()).remove(&cfg.id);
         });
         Ok(())
     }
@@ -478,7 +567,7 @@ impl Manager {
             Arc::new(RemoteForwards { targets: Mutex::new(HashMap::new()), stats: stats.clone() })
         });
         let mut notes = Vec::new();
-        let connected = connect_chain(library, session, secrets, &self.known_hosts, &mut notes, 0, forwards.clone()).await;
+        let connected = connect_chain(library, session, secrets, &self.gate, &mut notes, 0, forwards.clone()).await;
         let handle = match connected {
             Ok(h) => Arc::new(h),
             // After a drop, keep retrying (network may be down); first connection errors are final.
@@ -505,7 +594,7 @@ impl Manager {
                 let port = if port == 0 { cfg.listen_port as u32 } else { port };
                 let target = (cfg.target_host.clone(), cfg.target_port);
                 if let Some(f) = &forwards {
-                    let mut t = f.targets.lock().unwrap();
+                    let mut t = f.targets.lock().unwrap_or_else(|e| e.into_inner());
                     t.insert(port, target.clone());
                     t.insert(cfg.listen_port as u32, target);
                 }
@@ -536,6 +625,11 @@ impl Manager {
                 }
                 accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                     let Ok((mut sock, peer)) = accepted else { continue };
+                    // Don't let a flood of connections exhaust the PC or the server.
+                    if stats.active.load(Ordering::Relaxed) >= MAX_TUNNEL_CONNECTIONS {
+                        drop(sock);
+                        continue;
+                    }
                     let handle = handle.clone();
                     let stats = stats.clone();
                     let kind = cfg.kind;
@@ -544,9 +638,10 @@ impl Manager {
                         let (host, port, v4) = if kind == TunnelKind::Dynamic {
                             let mut first = [0u8; 1];
                             let v4 = sock.peek(&mut first).await.map(|_| first[0] == 4).unwrap_or(false);
-                            match tunnels::socks_handshake(&mut sock).await {
-                                Ok(req) => (req.host, req.port, v4),
-                                Err(_) => return,
+                            // A client that never finishes the SOCKS handshake is dropped after 10 s.
+                            match tokio::time::timeout(std::time::Duration::from_secs(10), tunnels::socks_handshake(&mut sock)).await {
+                                Ok(Ok(req)) => (req.host, req.port, v4),
+                                _ => return,
                             }
                         } else {
                             (th, tp, false)
@@ -612,7 +707,7 @@ fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
 struct ClientHandler {
     host: String,
     port: u16,
-    known_hosts: Arc<KnownHosts>,
+    gate: Arc<HostKeyGate>,
     /// Filled in during the handshake so the caller can show it to the person.
     note: Arc<Mutex<Option<String>>>,
     /// Dropped together with this connection; tells the jump host connection to close too.
@@ -635,7 +730,7 @@ impl client::Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let Some(fwd) = self.forwards.clone() else { return Ok(()) }; // dropping `reply` rejects
-        let target = fwd.targets.lock().unwrap().get(&connected_port).cloned();
+        let target = fwd.targets.lock().unwrap_or_else(|e| e.into_inner()).get(&connected_port).cloned();
         if let Some(target) = target {
             reply.accept().await;
             tunnels::spawn_remote_forward(channel.into_stream(), target, fwd.stats.clone());
@@ -644,20 +739,10 @@ impl client::Handler for ClientHandler {
     }
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        match self.known_hosts.check_and_remember(&self.host, self.port, &fp) {
-            HostKeyCheck::Known => Ok(true),
-            HostKeyCheck::New => {
-                *self.note.lock().unwrap() =
-                    Some(format!("New host {}:{} — remembered key {fp}", self.host, self.port));
-                Ok(true)
-            }
-            HostKeyCheck::Changed { expected } => bail!(
-                "HOST KEY CHANGED for {}:{}\n  expected {expected}\n  got      {fp}\nPossible man-in-the-middle attack. Remove the saved host key if the change is expected.",
-                self.host,
-                self.port
-            ),
+        if let Some(note) = self.gate.verify(&self.host, self.port, &key.public_key()).await? {
+            *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
         }
+        Ok(true)
     }
 }
 
@@ -666,7 +751,7 @@ type Connected = Handle<ClientHandler>;
 /// Tries every key the agent offers. The server is asked first whether it accepts a key, so the agent
 /// (and e.g. Bitwarden's approval prompt) is only asked to sign with a key that will work.
 /// Returns Ok(true) on success, Ok(false) if no key was accepted.
-async fn auth_with_agent<S>(handle: &mut Connected, user: &str, mut agent: russh::keys::agent::client::AgentClient<S>, keys_seen: &mut usize) -> Result<bool>
+async fn auth_with_agent<S>(handle: &mut Connected, user: &str, only_key: Option<&str>, mut agent: russh::keys::agent::client::AgentClient<S>, keys_seen: &mut usize) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -674,6 +759,14 @@ where
     *keys_seen += identities.len();
     for id in identities {
         let key = id.public_key().into_owned();
+        // If the session names one key (fingerprint or comment), don't offer the others to this server.
+        if let Some(want) = only_key.filter(|w| !w.trim().is_empty()) {
+            let fp = key.fingerprint(HashAlg::Sha256).to_string();
+            let comment = key.comment().to_string();
+            if !(fp == want.trim() || comment.eq_ignore_ascii_case(want.trim())) {
+                continue;
+            }
+        }
         let hash = if matches!(key.algorithm(), Algorithm::Rsa { .. }) { handle.best_supported_rsa_hash().await?.flatten() } else { None };
         match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
             Ok(r) if r.success() => return Ok(true),
@@ -694,7 +787,7 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
     if let Some(path) = std::env::var_os("HUBTERM_SSH_AUTH_SOCK").or_else(|| std::env::var_os("SSH_AUTH_SOCK")) {
         match AgentClient::connect_uds(&path).await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
                     return Ok(());
                 }
             }
@@ -706,7 +799,7 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
         // Bitwarden, 1Password and the Windows OpenSSH agent all serve this pipe.
         match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
                     return Ok(());
                 }
             }
@@ -715,7 +808,7 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
         // Pageant / MobAgent.
         match AgentClient::connect_pageant().await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
                     return Ok(());
                 }
             }
@@ -761,6 +854,9 @@ async fn authenticate(handle: &mut Connected, cfg: &SessionConfig, secret: Optio
         }
         AuthMethod::Key => {
             let path = cfg.key_path.as_deref().ok_or_else(|| anyhow!("no key file configured"))?;
+            if crate::grants::is_network_path(path) {
+                bail!("key files on network shares aren't allowed ({path}) — copy the key to this PC");
+            }
             if !std::path::Path::new(path).exists() {
                 bail!("key file not found: {path}");
             }
@@ -800,7 +896,7 @@ fn connect_chain<'a>(
     library: &'a Library,
     cfg: &'a SessionConfig,
     secrets: &'a HashMap<String, String>,
-    known_hosts: &'a Arc<KnownHosts>,
+    gate: &'a Arc<HostKeyGate>,
     notes: &'a mut Vec<String>,
     depth: u8,
     forwards: Option<Arc<RemoteForwards>>,
@@ -813,7 +909,7 @@ fn connect_chain<'a>(
         let mut handler = ClientHandler {
             host: cfg.host.clone(),
             port: cfg.port,
-            known_hosts: known_hosts.clone(),
+            gate: gate.clone(),
             note: note.clone(),
             _jump_guard: None,
             forwards,
@@ -821,7 +917,7 @@ fn connect_chain<'a>(
         let mut handle = match cfg.jump_host_id.as_deref().filter(|j| !j.is_empty()) {
             Some(jump_id) => {
                 let jump = library.find(jump_id).ok_or_else(|| anyhow!("jump host no longer exists"))?;
-                let jump_handle = connect_chain(library, jump, secrets, known_hosts, notes, depth + 1, None).await?;
+                let jump_handle = connect_chain(library, jump, secrets, gate, notes, depth + 1, None).await?;
                 let channel = jump_handle
                     .channel_open_direct_tcpip(cfg.host.clone(), cfg.port as u32, "127.0.0.1", 0)
                     .await
@@ -837,7 +933,7 @@ fn connect_chain<'a>(
             }
             None => client::connect(ssh_config(), (cfg.host.as_str(), cfg.port), handler).await?,
         };
-        if let Some(n) = note.lock().unwrap().take() {
+        if let Some(n) = note.lock().unwrap_or_else(|e| e.into_inner()).take() {
             notes.push(n);
         }
         authenticate(&mut handle, cfg, secrets.get(&cfg.id).map(|s| s.as_str())).await?;

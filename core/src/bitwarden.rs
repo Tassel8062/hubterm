@@ -109,7 +109,7 @@ impl Bitwarden {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        if let Some(s) = self.session.lock().unwrap().as_ref() {
+        if let Some(s) = self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             cmd.env("BW_SESSION", s);
         }
         #[cfg(windows)]
@@ -135,7 +135,7 @@ impl Bitwarden {
             Some(raw) => {
                 // `bw status` reports "unlocked" only when our session key is valid.
                 if raw.status != "unlocked" {
-                    *self.session.lock().unwrap() = None;
+                    *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 BwStatus { installed: true, path: Some(l.shown), status: raw.status, email: raw.user_email }
             }
@@ -155,17 +155,17 @@ impl Bitwarden {
         if key.is_empty() || key.contains(' ') {
             bail!("unexpected answer from bw unlock");
         }
-        *self.session.lock().unwrap() = Some(key);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
         let _ = self.run(&["sync"], &[]); // pick up items added since the last sync
         Ok(())
     }
 
     pub fn lock(&self) {
-        *self.session.lock().unwrap() = None;
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn require_unlocked(&self) -> Result<()> {
-        if self.session.lock().unwrap().is_none() {
+        if self.session.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             bail!("Bitwarden is locked");
         }
         Ok(())

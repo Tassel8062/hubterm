@@ -1,0 +1,132 @@
+//! Which local files and folders the UI may use.
+//!
+//! The web UI never gets to name arbitrary paths: files and folders become usable only when the
+//! person drops them on the window or picks them in a dialog run by the backend. That way, even a
+//! compromised UI can't read or write files the person didn't choose.
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// `\\server\share\…`, `//server/…`, `\\?\UNC\…` and other `\\?\` device paths. Opening such a
+/// path makes Windows authenticate to the server, which can leak the user's login hash.
+pub fn is_network_path(p: &str) -> bool {
+    let t = p.trim();
+    t.starts_with("\\\\") || t.starts_with("//") || t.starts_with("\\??\\")
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Persisted {
+    dirs: Vec<PathBuf>,
+}
+
+pub struct Grants {
+    /// Where folders the person chose to keep using (e.g. their download folder) are remembered.
+    path: Option<PathBuf>,
+    files: Mutex<HashSet<PathBuf>>,
+    dirs: Mutex<HashSet<PathBuf>>,
+    persistent: Mutex<HashSet<PathBuf>>,
+}
+
+impl Grants {
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let persisted: Persisted = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let dirs: HashSet<PathBuf> = persisted.dirs.iter().map(|d| normalize(d)).collect();
+        Grants { path, files: Mutex::new(HashSet::new()), persistent: Mutex::new(dirs.clone()), dirs: Mutex::new(dirs) }
+    }
+
+    /// Allows a file or folder (and, for a folder, everything inside it) for this run.
+    pub fn grant(&self, p: &Path) {
+        if is_network_path(&p.to_string_lossy()) {
+            return;
+        }
+        let n = normalize(p);
+        if n.is_dir() {
+            self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(n);
+        } else {
+            self.files.lock().unwrap_or_else(|e| e.into_inner()).insert(n);
+        }
+    }
+
+    /// Allows a folder and remembers it across restarts.
+    pub fn grant_dir_persistent(&self, p: &Path) {
+        if is_network_path(&p.to_string_lossy()) {
+            return;
+        }
+        let n = normalize(p);
+        self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(n.clone());
+        let mut keep = self.persistent.lock().unwrap_or_else(|e| e.into_inner());
+        keep.insert(n);
+        if let Some(path) = &self.path {
+            let data = Persisted { dirs: keep.iter().cloned().collect() };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(path, bytes);
+            }
+        }
+    }
+
+    /// True if `p` was granted itself or lies inside a granted folder.
+    pub fn allows(&self, p: &Path) -> bool {
+        if is_network_path(&p.to_string_lossy()) {
+            return false;
+        }
+        let n = normalize(p);
+        if self.files.lock().unwrap_or_else(|e| e.into_inner()).contains(&n) {
+            return true;
+        }
+        self.dirs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| n.starts_with(d))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_granted_paths_are_allowed() {
+        let root = std::env::temp_dir().join(format!("hubterm-grants-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("picked");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "x").unwrap();
+        std::fs::write(root.join("dropped.txt"), "x").unwrap();
+        std::fs::write(root.join("secret.txt"), "x").unwrap();
+        let store = root.join("grants.json");
+
+        let g = Grants::load(Some(store.clone()));
+        assert!(!g.allows(&root.join("secret.txt")));
+        g.grant(&root.join("dropped.txt"));
+        assert!(g.allows(&root.join("dropped.txt")));
+        assert!(!g.allows(&root.join("secret.txt")), "granting a file doesn't open its folder");
+        g.grant_dir_persistent(&dir);
+        assert!(g.allows(&dir.join("sub/a.txt")));
+        assert!(!g.allows(&dir.join("../secret.txt")), "no escaping with ..");
+
+        // Folder grants survive a restart; file grants don't.
+        let g2 = Grants::load(Some(store));
+        assert!(g2.allows(&dir.join("sub/a.txt")));
+        assert!(!g2.allows(&root.join("dropped.txt")));
+    }
+
+    #[test]
+    fn network_paths_are_never_allowed() {
+        assert!(is_network_path(r"\\evil\share\id_rsa"));
+        assert!(is_network_path("//evil/share/id_rsa"));
+        assert!(is_network_path(r"\\?\UNC\evil\share\x"));
+        assert!(is_network_path(r"\\?\C:\x"));
+        assert!(!is_network_path(r"C:\Users\me\.ssh\id_ed25519"));
+        let g = Grants::load(None);
+        g.grant(Path::new(r"\\evil\share"));
+        assert!(!g.allows(Path::new(r"\\evil\share\x")));
+    }
+}

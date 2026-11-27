@@ -1,5 +1,6 @@
 //! hubterm-core: UI-independent session logic (saved sessions, local PTY shells, SSH).
 pub mod bitwarden;
+pub mod grants;
 pub mod keys;
 pub mod manager;
 pub mod mobaxterm;
@@ -8,8 +9,8 @@ pub mod shells;
 pub mod store;
 pub mod tunnels;
 
-pub use manager::{Manager, Sink};
+pub use manager::{HostKeyPrompt, Manager, Sink};
 pub use sftp::{RemoteEntry, TransferEvent};
 pub use shells::ShellInfo;
 pub use tunnels::{TunnelConfig, TunnelKind, TunnelStatus};
-pub use store::{AuthMethod, KnownHosts, Library, SessionConfig, SessionKind};
+pub use store::{KnownHost, AuthMethod, KnownHosts, Library, SessionConfig, SessionKind};

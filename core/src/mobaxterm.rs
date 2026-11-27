@@ -19,6 +19,8 @@ pub struct MobaImport {
     pub folders: Vec<String>,
     /// Sessions that weren't imported: (name, folder, reason).
     pub skipped: Vec<(String, String, String)>,
+    /// Things changed for safety during import, shown in the preview.
+    pub warnings: Vec<String>,
 }
 
 /// MobaXterm files are Windows-1252; turn them into a String without losing characters.
@@ -117,7 +119,7 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
         let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
+        if t.len() >= 2 && t.starts_with('[') && t.ends_with(']') {
             let name = &t[1..t.len() - 1];
             in_bookmarks = name == "Bookmarks" || name.starts_with("Bookmarks_");
             folder = join_root("");
@@ -155,7 +157,11 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
         let port = field(&settings, 2).parse::<u16>().ok().filter(|p| *p > 0).unwrap_or(22);
         let username = field(&settings, 3).to_string();
         let (key_idx, command) = if kind == "0" { (14, unescape(field(&settings, 7))) } else { (9, String::new()) };
-        let key_path = expand_path(field(&settings, key_idx));
+        let mut key_path = expand_path(field(&settings, key_idx));
+        if key_path.as_deref().is_some_and(crate::grants::is_network_path) {
+            out.warnings.push(format!("{name}: key file on a network share was removed ({})", key_path.unwrap_or_default()));
+            key_path = None;
+        }
 
         let mut s = SessionConfig {
             id: new_id(),
@@ -185,7 +191,7 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
                 let id = gateways
                     .entry(k)
                     .or_insert_with(|| {
-                        let gkey = keys.get(i).and_then(|k| expand_path(k));
+                        let gkey = keys.get(i).and_then(|k| expand_path(k)).filter(|k| !crate::grants::is_network_path(k));
                         let g = SessionConfig {
                             id: new_id(),
                             name: format!("Jump {gu}@{gh}"),
@@ -284,6 +290,17 @@ Box= #109#0%box.lan%%%%-1%-1%%%%%0%0%0%%%-1#MobaFont#0# #-1\r\n";
         assert_eq!(r.skipped[0].0, "Desktop");
         assert!(r.skipped[0].2.contains("RDP"));
         assert!(r.folders.contains(&"MobaXterm/Homelab/NAS".to_string()));
+    }
+
+    #[test]
+    fn hostile_input_is_handled() {
+        // A lone "[" used to panic; network-share key paths are dropped with a warning.
+        let text = "[\r\n[Bookmarks]\r\nSubRep=\r\nEvil= #109#0%10.0.0.9%22%root%%-1%-1%%%%%0%0%0%\\\\attacker\\s\\id_rsa%%-1#MobaFont#0# #-1\r\n";
+        let r = parse(text, "");
+        assert_eq!(r.sessions.len(), 1);
+        assert_eq!(r.sessions[0].key_path, None);
+        assert_eq!(r.sessions[0].auth, AuthMethod::Password);
+        assert!(r.warnings[0].contains("network share"), "{:?}", r.warnings);
     }
 
     #[test]

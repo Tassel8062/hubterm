@@ -45,6 +45,8 @@ pub struct SessionConfig {
     pub bitwarden_item: Option<String>,
     /// Item name, for display only.
     pub bitwarden_name: Option<String>,
+    /// SSH agent login: only offer this key (SHA256 fingerprint or key comment); empty = try all.
+    pub agent_key: Option<String>,
     /// Session icon, owned by the UI: {"kind":"mdi","name","path","color"} or {"kind":"image","data"}.
     pub icon: Option<serde_json::Value>,
 }
@@ -168,15 +170,37 @@ impl Library {
     }
 
     /// Reads a HubTerm export (or a raw sessions.json).
-    pub fn read_export(source: &Path) -> anyhow::Result<Library> {
+    pub fn read_export(source: &Path) -> anyhow::Result<(Library, Vec<String>)> {
         let text = std::fs::read_to_string(source)?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("not a HubTerm sessions file"))?;
         let is_export = value.get("format").and_then(|f| f.as_str()) == Some("hubterm-sessions");
         if !is_export && value.get("sessions").is_none() {
             anyhow::bail!("not a HubTerm sessions file");
         }
-        let lib: Library = serde_json::from_value(value)?;
-        Ok(lib)
+        let mut lib: Library = serde_json::from_value(value)?;
+        let warnings = lib.sanitize_imported();
+        Ok((lib, warnings))
+    }
+
+    /// Makes an imported library safe to use: no key files on network shares (opening one leaks the
+    /// Windows login hash) and tunnels that only listen on this PC. Returns what was changed.
+    pub fn sanitize_imported(&mut self) -> Vec<String> {
+        let mut warnings = vec![];
+        for s in &mut self.sessions {
+            if s.key_path.as_deref().is_some_and(crate::grants::is_network_path) {
+                warnings.push(format!("{}: key file on a network share was removed", s.name));
+                s.key_path = None;
+                s.auth = AuthMethod::Password;
+            }
+        }
+        for t in &mut self.tunnels {
+            let local = matches!(t.listen_host.trim(), "" | "127.0.0.1" | "localhost" | "::1");
+            if !local && t.kind != crate::tunnels::TunnelKind::Remote {
+                warnings.push(format!("tunnel {}: now listens only on this PC (was {})", t.name, t.listen_host));
+                t.listen_host = "127.0.0.1".into();
+            }
+        }
+        warnings
     }
 }
 
@@ -211,31 +235,68 @@ impl KnownHosts {
         KnownHosts { path, map: Mutex::new(map) }
     }
 
-    /// Checks `fingerprint` for `host:port`; stores it if the host is new.
-    pub fn check_and_remember(&self, host: &str, port: u16, fingerprint: &str) -> HostKeyCheck {
-        let key = format!("{host}:{port}");
-        let mut map = self.map.lock().unwrap();
-        match map.get(&key) {
-            Some(fp) if fp == fingerprint => HostKeyCheck::Known,
-            Some(fp) => HostKeyCheck::Changed { expected: fp.clone() },
-            None => {
-                map.insert(key, fingerprint.to_string());
-                if let Ok(bytes) = serde_json::to_vec_pretty(&*map) {
-                    let _ = write_atomic(&self.path, &bytes);
-                }
-                HostKeyCheck::New
-            }
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn persist(&self, map: &HashMap<String, String>) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+            let _ = write_atomic(&self.path, &bytes);
         }
     }
 
-    pub fn forget(&self, host: &str, port: u16) {
-        let mut map = self.map.lock().unwrap();
-        if map.remove(&format!("{host}:{port}")).is_some() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*map) {
-                let _ = write_atomic(&self.path, &bytes);
-            }
+    /// Compares `fingerprint` with the saved one for `host:port` without changing anything.
+    pub fn check(&self, host: &str, port: u16, fingerprint: &str) -> HostKeyCheck {
+        match self.lock().get(&format!("{host}:{port}")) {
+            Some(fp) if fp == fingerprint => HostKeyCheck::Known,
+            Some(fp) => HostKeyCheck::Changed { expected: fp.clone() },
+            None => HostKeyCheck::New,
         }
     }
+
+    /// Saves (or replaces) the trusted fingerprint for `host:port`.
+    pub fn remember(&self, host: &str, port: u16, fingerprint: &str) {
+        let mut map = self.lock();
+        map.insert(format!("{host}:{port}"), fingerprint.to_string());
+        self.persist(&map);
+    }
+
+    /// Checks `fingerprint` for `host:port`; stores it if the host is new (trust on first use).
+    pub fn check_and_remember(&self, host: &str, port: u16, fingerprint: &str) -> HostKeyCheck {
+        let r = self.check(host, port, fingerprint);
+        if matches!(r, HostKeyCheck::New) {
+            self.remember(host, port, fingerprint);
+        }
+        r
+    }
+
+    pub fn forget(&self, host: &str, port: u16) {
+        let mut map = self.lock();
+        if map.remove(&format!("{host}:{port}")).is_some() {
+            self.persist(&map);
+        }
+    }
+
+    /// All trusted hosts, sorted by name.
+    pub fn list(&self) -> Vec<KnownHost> {
+        let mut v: Vec<KnownHost> = self
+            .lock()
+            .iter()
+            .filter_map(|(k, fp)| {
+                let (host, port) = k.rsplit_once(':')?;
+                Some(KnownHost { host: host.to_string(), port: port.parse().ok()?, fingerprint: fp.clone() })
+            })
+            .collect();
+        v.sort_by(|a, b| a.host.cmp(&b.host).then(a.port.cmp(&b.port)));
+        v
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct KnownHost {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
 }
 
 #[cfg(test)]
@@ -280,10 +341,20 @@ mod tests {
         lib(3).export(&f).unwrap();
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(text.contains("\"format\": \"hubterm-sessions\""));
-        assert_eq!(Library::read_export(&f).unwrap().sessions.len(), 3);
+        assert_eq!(Library::read_export(&f).unwrap().0.sessions.len(), 3);
         // plain sessions.json is accepted too
         lib(2).save(&dir.join("sessions.json")).unwrap();
-        assert_eq!(Library::read_export(&dir.join("sessions.json")).unwrap().sessions.len(), 2);
+        assert_eq!(Library::read_export(&dir.join("sessions.json")).unwrap().0.sessions.len(), 2);
+        // hostile import: network key path and an open tunnel get fixed, with warnings
+        let mut evil = lib(1);
+        evil.sessions[0].key_path = Some("\\\\attacker\\s\\id".into());
+        evil.sessions[0].auth = AuthMethod::Key;
+        evil.tunnels.push(crate::tunnels::TunnelConfig { id: "t".into(), name: "socks".into(), kind: crate::tunnels::TunnelKind::Dynamic, listen_host: "0.0.0.0".into(), listen_port: 1080, ..Default::default() });
+        evil.export(&dir.join("evil.json")).unwrap();
+        let (clean, warnings) = Library::read_export(&dir.join("evil.json")).unwrap();
+        assert_eq!(clean.sessions[0].key_path, None);
+        assert_eq!(clean.tunnels[0].listen_host, "127.0.0.1");
+        assert_eq!(warnings.len(), 2);
         std::fs::write(dir.join("other.json"), "{\"hello\": 1}").unwrap();
         assert!(Library::read_export(&dir.join("other.json")).is_err());
     }
