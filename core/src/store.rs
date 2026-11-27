@@ -9,6 +9,8 @@ pub enum SessionKind {
     #[default]
     Ssh,
     Local,
+    /// Windows Remote Desktop, opened in mstsc.exe (optionally through an SSH jump host).
+    Rdp,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -49,6 +51,8 @@ pub struct SessionConfig {
     pub agent_key: Option<String>,
     /// Session icon, owned by the UI: {"kind":"mdi","name","path","color"} or {"kind":"image","data"}.
     pub icon: Option<serde_json::Value>,
+    /// Remote Desktop options (RDP sessions only).
+    pub rdp: Option<crate::rdp::RdpOptions>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -192,6 +196,10 @@ impl Library {
                 s.key_path = None;
                 s.auth = AuthMethod::Password;
             }
+            if let Some(r) = s.rdp.as_mut().filter(|r| r.drives) {
+                warnings.push(format!("{}: sharing this PC's drives with the remote computer was turned off", s.name));
+                r.drives = false;
+            }
         }
         for t in &mut self.tunnels {
             let local = matches!(t.listen_host.trim(), "" | "127.0.0.1" | "localhost" | "::1");
@@ -292,7 +300,7 @@ impl KnownHosts {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct KnownHost {
     pub host: String,
     pub port: u16,

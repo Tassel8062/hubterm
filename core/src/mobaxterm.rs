@@ -145,6 +145,25 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
         let settings: Vec<&str> = parts.get(2).copied().unwrap_or("").split('%').collect();
         let kind = field(&settings, 0);
         let name = key.to_string();
+        if kind == "4" {
+            let host = field(&settings, 1).to_string();
+            if host.is_empty() {
+                out.skipped.push((name, folder.clone(), "no host".into()));
+                continue;
+            }
+            out.sessions.push(SessionConfig {
+                id: new_id(),
+                name,
+                folder: folder.clone(),
+                kind: SessionKind::Rdp,
+                host,
+                port: field(&settings, 2).parse::<u16>().ok().filter(|p| *p > 0).unwrap_or(crate::rdp::DEFAULT_PORT),
+                username: field(&settings, 3).to_string(),
+                rdp: Some(Default::default()),
+                ..Default::default()
+            });
+            continue;
+        }
         if kind != "0" && kind != "7" {
             out.skipped.push((name, folder.clone(), format!("{} sessions aren't supported yet", kind_name(kind))));
             continue;
@@ -286,9 +305,9 @@ Box= #109#0%box.lan%%%%-1%-1%%%%%0%0%0%%%-1#MobaFont#0# #-1\r\n";
         let boxs = by_name("Box");
         assert_eq!((boxs.port, boxs.username.as_str(), boxs.folder.as_str()), (22, "", "MobaXterm/Café"));
 
-        assert_eq!(r.skipped.len(), 1);
-        assert_eq!(r.skipped[0].0, "Desktop");
-        assert!(r.skipped[0].2.contains("RDP"));
+        let desk = by_name("Desktop");
+        assert_eq!((desk.kind, desk.host.as_str(), desk.port, desk.username.as_str()), (SessionKind::Rdp, "192.168.1.50", 3389, "me"));
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
         assert!(r.folders.contains(&"MobaXterm/Homelab/NAS".to_string()));
     }
 

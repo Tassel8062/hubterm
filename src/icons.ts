@@ -34,7 +34,7 @@ function svgIcon(path: string, color?: string | null, size = 16): SVGSVGElement 
 }
 
 /** Icon element for a session; falls back to a server / console icon. */
-export function renderIcon(icon: unknown, fallback: "ssh" | "local", size = 16): HTMLElement {
+export function renderIcon(icon: unknown, fallback: "ssh" | "local" | "rdp", size = 16): HTMLElement {
   const wrap = el("span", "sess-icon");
   const i = icon as SessionIcon | null | undefined;
   if (i && i.kind === "image" && typeof i.data === "string" && i.data.startsWith("data:image/")) {
@@ -46,7 +46,7 @@ export function renderIcon(icon: unknown, fallback: "ssh" | "local", size = 16):
   } else if (i && i.kind === "mdi" && typeof i.path === "string") {
     wrap.appendChild(svgIcon(i.path, i.color, size));
   } else {
-    wrap.appendChild(svgIcon(SUGGESTED_ICONS[fallback === "ssh" ? "server" : "console"], null, size));
+    wrap.appendChild(svgIcon(SUGGESTED_ICONS[fallback === "ssh" ? "server" : fallback === "rdp" ? "monitor" : "console"], null, size));
     wrap.classList.add("default");
   }
   return wrap;

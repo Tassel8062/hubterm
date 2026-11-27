@@ -285,3 +285,19 @@ body.alt-held .menu-top u, .menu-top.open u { text-decoration: underline; }
 .known-hosts { display: flex; flex-direction: column; gap: 4px; }
 .kh-row { display: grid; grid-template-columns: minmax(120px, auto) 1fr auto; gap: 10px; align-items: center; font-size: 12px; }
 .kh-row code { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* copy-on-select confirmation */
+.pane { position: relative; }
+.copied-flash { position: absolute; right: 14px; bottom: 12px; z-index: 5; padding: 3px 10px; border-radius: 6px; background: var(--accent, #2dd4bf); color: #04201c; font-size: 12px; font-weight: 600; pointer-events: none; opacity: 1; transition: opacity .35s ease; }
+.copied-flash.out { opacity: 0; }
+
+/* session editor: groups of checkboxes (RDP options) */
+.checks { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.checks select { min-width: 160px; }
+label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+label.check input { margin: 0; }
+
+/* automatic backups */
+.autobackup { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.autobackup h4 { margin: 6px 0 0; }
+.backup-status { font-size: 12px; word-break: break-all; }

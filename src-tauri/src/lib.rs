@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use hubterm_core::autobackup::{self, BackupConfig, Bundle};
 use hubterm_core::bitwarden::{Bitwarden, BwItem, BwStatus};
 use hubterm_core::grants::{is_network_path, Grants};
 use hubterm_core::keys::{self, KeyInfo};
@@ -11,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter, Manager as _, State};
 use tauri_plugin_dialog::DialogExt;
+
+mod rdp_launch;
 
 // Security model: the web UI can't name local paths for the backend to read or write. Files are
 // chosen in dialogs run here, or dropped on the window, and recorded in `Grants`; anything else is
@@ -71,6 +74,10 @@ struct AppState {
     keys: Mutex<HashMap<String, KeyInfo>>,
     library_path: PathBuf,
     library: Mutex<Library>,
+    backup_path: PathBuf,
+    backup: Mutex<BackupConfig>,
+    /// Backup files opened for restoring, waiting for the person to confirm.
+    restores: Mutex<HashMap<String, Bundle>>,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -129,6 +136,15 @@ async fn open_ssh(state: State<'_, AppState>, session_id: String, secrets: HashM
     state.manager.open_ssh(library, &session_id, secrets, cols, rows).map_err(err)
 }
 
+/// Opens a Remote Desktop session in Windows' own client. `password` (from Bitwarden) is handed
+/// over through Windows Credential Manager for this connection only.
+#[tauri::command]
+async fn rdp_open(state: State<'_, AppState>, session_id: String, secrets: HashMap<String, String>, password: Option<String>) -> Result<String, String> {
+    let library = lock(&state.library).clone();
+    let rdp_dir = state.settings_path.parent().map(|d| d.join("rdp")).ok_or("no config folder")?;
+    rdp_launch::open(state.manager.clone(), rdp_launch::Launch { library, session_id, secrets, password, rdp_dir }).await.map_err(err)
+}
+
 #[tauri::command]
 fn term_write(state: State<AppState>, id: String, data: String) -> Result<(), String> {
     let bytes = B64.decode(data).map_err(err)?;
@@ -150,6 +166,25 @@ fn term_close(state: State<AppState>, id: String) {
 #[tauri::command]
 fn host_key_answer(state: State<AppState>, prompt_id: String, trust: bool) {
     state.manager.answer_host_key(&prompt_id, trust);
+}
+
+/// Writes text to the Windows clipboard. Another program (clipboard history, a password manager,
+/// a remote-desktop window) can hold the clipboard open for a moment, so retry briefly.
+#[tauri::command]
+async fn clipboard_write(app: AppHandle, text: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    if text.len() > 64 * 1024 * 1024 {
+        return Err("selection is too large to copy".into());
+    }
+    let mut last = String::new();
+    for attempt in 0..8 {
+        match app.clipboard().write_text(text.clone()) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+    }
+    Err(format!("the clipboard is in use by another program ({last})"))
 }
 
 #[tauri::command]
@@ -535,6 +570,163 @@ fn settings_get(state: State<AppState>) -> serde_json::Value {
     std::fs::read_to_string(&state.settings_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))
 }
 
+fn write_settings(path: &Path, settings: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(settings).map_err(err)?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("settings too large".into());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+// ---------------------------------------------------------------- backups
+
+/// Writes a backup now and records the outcome; tells the UI either way.
+fn run_backup(app: &AppHandle, state: &AppState) -> Result<String, String> {
+    let (folder, keep) = {
+        let c = lock(&state.backup);
+        (c.folder.clone(), c.keep)
+    };
+    let Some(folder) = folder else { return Err("choose a backup folder first".into()) };
+    let bundle = Bundle::new(&app.package_info().version.to_string(), lock(&state.library).clone(), settings_get_inner(state), state.manager.known_hosts().list());
+    let result = autobackup::write(Path::new(&folder), &bundle, keep).map_err(err);
+    let snapshot = {
+        let mut c = lock(&state.backup);
+        let now = autobackup::now();
+        c.last_attempt = Some(now);
+        match &result {
+            Ok(p) => {
+                c.last_ok = Some(now);
+                c.last_file = Some(p.to_string_lossy().into_owned());
+                c.last_error = None;
+            }
+            Err(e) => c.last_error = Some(e.clone()),
+        }
+        let _ = c.save(&state.backup_path);
+        c.clone()
+    };
+    let _ = app.emit("backup-status", snapshot);
+    result.map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn backup_config_get(state: State<AppState>) -> BackupConfig {
+    lock(&state.backup).clone()
+}
+
+#[tauri::command]
+fn backup_config_set(state: State<AppState>, enabled: bool, every_hours: u32, keep: u32) -> Result<BackupConfig, String> {
+    let mut c = lock(&state.backup);
+    if enabled && c.folder.is_none() {
+        return Err("choose a backup folder first".into());
+    }
+    c.set_schedule(enabled, every_hours, keep);
+    c.save(&state.backup_path).map_err(err)?;
+    Ok(c.clone())
+}
+
+/// The backup folder is picked here (a network share or OneDrive folder is fine — you chose it).
+#[tauri::command]
+async fn backup_folder_pick(app: AppHandle) -> Result<Option<BackupConfig>, String> {
+    let a = app.clone();
+    let dir = blocking(move || Ok(a.dialog().file().set_title("Folder for HubTerm backups").blocking_pick_folder().and_then(|p| p.into_path().ok()))).await?;
+    let Some(dir) = dir else { return Ok(None) };
+    let state = app.state::<AppState>();
+    let mut c = lock(&state.backup);
+    c.folder = Some(dir.to_string_lossy().into_owned());
+    c.last_error = None;
+    c.last_attempt = None;
+    c.save(&state.backup_path).map_err(err)?;
+    Ok(Some(c.clone()))
+}
+
+#[tauri::command]
+async fn backup_now(app: AppHandle) -> Result<String, String> {
+    let a = app.clone();
+    blocking(move || {
+        let state = a.state::<AppState>();
+        run_backup(&a, &state)
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct RestorePreview {
+    token: String,
+    file: String,
+    created: u64,
+    app_version: String,
+    sessions: usize,
+    folders: usize,
+    tunnels: usize,
+    known_hosts: usize,
+    has_settings: bool,
+}
+
+#[tauri::command]
+async fn backup_restore_pick(app: AppHandle) -> Result<Option<RestorePreview>, String> {
+    let a = app.clone();
+    let start = lock(&app.state::<AppState>().backup).folder.clone();
+    let picked = blocking(move || {
+        let mut d = a.dialog().file().set_title("Restore HubTerm backup").add_filter("HubTerm backup", &["json"]);
+        if let Some(f) = start {
+            d = d.set_directory(f);
+        }
+        Ok(d.blocking_pick_file().and_then(|p| p.into_path().ok()))
+    })
+    .await?;
+    let Some(path) = picked else { return Ok(None) };
+    let bundle = blocking({
+        let path = path.clone();
+        move || autobackup::read(&path).map_err(err)
+    })
+    .await?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let preview = RestorePreview {
+        token: token.clone(),
+        file: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        created: bundle.created,
+        app_version: bundle.app_version.clone(),
+        sessions: bundle.library.sessions.len(),
+        folders: bundle.library.folders.len(),
+        tunnels: bundle.library.tunnels.len(),
+        known_hosts: bundle.known_hosts.len(),
+        has_settings: bundle.settings.as_object().is_some_and(|o| !o.is_empty()),
+    };
+    lock(&app.state::<AppState>().restores).insert(token, bundle);
+    Ok(Some(preview))
+}
+
+/// Restores the chosen parts. The current sessions are backed up first (⋯ → Restore backup).
+#[tauri::command]
+fn backup_restore_apply(state: State<AppState>, token: String, sessions: bool, settings: bool, known_hosts: bool) -> Result<Vec<String>, String> {
+    let Some(mut bundle) = lock(&state.restores).remove(&token) else { return Err("open the backup file again".into()) };
+    let mut warnings = vec![];
+    if sessions {
+        warnings.extend(bundle.library.sanitize_imported());
+        bundle.library.save_with_backup_opts(&state.library_path, true).map_err(err)?;
+        *lock(&state.library) = bundle.library;
+    }
+    if settings && bundle.settings.is_object() {
+        write_settings(&state.settings_path, &bundle.settings)?;
+    }
+    if known_hosts {
+        let kh = state.manager.known_hosts();
+        for h in &bundle.known_hosts {
+            kh.remember(&h.host, h.port, &h.fingerprint);
+        }
+    }
+    Ok(warnings)
+}
+
+fn settings_get_inner(state: &AppState) -> serde_json::Value {
+    std::fs::read_to_string(&state.settings_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))
+}
+
 #[tauri::command]
 fn settings_save(state: State<AppState>, settings: serde_json::Value) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(&settings).map_err(err)?;
@@ -605,6 +797,19 @@ pub fn run() {
                 keys: Mutex::new(HashMap::new()),
                 library_path,
                 library: Mutex::new(library),
+                backup: Mutex::new(BackupConfig::load(&dir.join("backup.json"))),
+                backup_path: dir.join("backup.json"),
+                restores: Mutex::new(HashMap::new()),
+            });
+            // Scheduled backups: check once a minute (also catches up after the PC was off).
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 60 }));
+                let state = handle.state::<AppState>();
+                let due = lock(&state.backup).is_due(autobackup::now());
+                if due {
+                    let _ = run_backup(&handle, &state);
+                }
             });
             Ok(())
         })
@@ -627,6 +832,14 @@ pub fn run() {
             term_resize,
             term_close,
             host_key_answer,
+            clipboard_write,
+            backup_config_get,
+            backup_config_set,
+            backup_folder_pick,
+            backup_now,
+            backup_restore_pick,
+            backup_restore_apply,
+            rdp_open,
             known_hosts_list,
             forget_host,
             sftp_home,

@@ -14,9 +14,10 @@ import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
 import { KeysView } from "./keys";
 import { buildRules, loadSettings, onSettingsChange, settings, SettingsView, termTheme, updateSettings } from "./settings";
 import { pickIcon, renderIcon } from "./icons";
+import { backupNow, initAutoBackup, restoreFromFile } from "./autobackup";
 import { exportSessions, importFile, importMobaXterm, LibraryDeps, restoreBackup } from "./library-io";
 import { MenuBar } from "./menubar";
-import { ensureBitwarden, forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
+import { bitwardenPassword, ensureBitwarden, forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
 
 // ------------------------------------------------------------------ types
 
@@ -24,7 +25,7 @@ interface SessionConfig {
   id: string;
   name: string;
   folder: string;
-  kind: "ssh" | "local";
+  kind: "ssh" | "local" | "rdp";
   host: string;
   port: number;
   username: string;
@@ -38,7 +39,21 @@ interface SessionConfig {
   local_shell: string | null;
   icon?: unknown;
   agent_key?: string | null;
+  rdp?: RdpOptions | null;
 }
+interface RdpOptions {
+  display: "fullscreen" | "window";
+  width: number;
+  height: number;
+  multimon: boolean;
+  fit: boolean;
+  clipboard: boolean;
+  drives: boolean;
+  printers: boolean;
+  audio: "local" | "remote" | "off";
+  admin: boolean;
+}
+const RDP_DEFAULTS: RdpOptions = { display: "fullscreen", width: 1600, height: 900, multimon: false, fit: true, clipboard: true, drives: false, printers: false, audio: "local", admin: false };
 interface Library {
   folders: string[];
   sessions: SessionConfig[];
@@ -193,23 +208,51 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
     theme: termTheme(),
   });
   (elp.querySelector(".term") as HTMLElement).style.background = termTheme().background ?? "";
-  // Copy-on-select: copy once when the mouse is released (also if released outside the pane),
-  // not on every selection change while dragging.
+  // Copy-on-select: copy once the selection is finished (mouse released), not on every change
+  // while dragging. Listeners use the capture phase because xterm stops the mousedown from
+  // bubbling when Shift+drag selects inside mouse-mode programs (tmux, htop, vim).
   const termEl = elp.querySelector(".term") as HTMLElement;
   let selecting = false;
-  termEl.addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
-    selecting = true;
-    // Programs like tmux (mouse mode), htop, mc or vim (mouse=a) take over the mouse; text is
-    // then selected with Shift+drag. Explain that once.
-    if (!e.shiftKey && term.modes.mouseTrackingMode !== "none") showShiftSelectTip();
-  });
-  window.addEventListener("mouseup", (e) => {
-    if (!selecting || e.button !== 0 || !elp.isConnected) return;
+  let lastCopy = { text: "", at: 0 };
+  const copySelection = () => {
+    if (!settings().copyOnSelect || !elp.isConnected || !term.hasSelection()) return;
+    const text = term.getSelection();
+    if (!text || (text === lastCopy.text && Date.now() - lastCopy.at < 400)) return;
+    lastCopy = { text, at: Date.now() };
+    void copyText(text).then((ok) => ok && flashCopied(elp));
+  };
+  termEl.addEventListener(
+    "mousedown",
+    (e) => {
+      if (e.button !== 0) return;
+      selecting = true;
+      // Programs like tmux (mouse mode), htop, mc or vim (mouse=a) take over the mouse; text is
+      // then selected with Shift+drag. Explain that once.
+      if (!e.shiftKey && term.modes.mouseTrackingMode !== "none") showShiftSelectTip();
+    },
+    true,
+  );
+  const release = (e: MouseEvent | PointerEvent) => {
+    if (!selecting || e.button !== 0) return;
     selecting = false;
-    setTimeout(() => {
-      if (settings().copyOnSelect && term.hasSelection()) void copyText(term.getSelection());
-    }, 0);
+    setTimeout(copySelection, 0); // let xterm finish the selection (double/triple click) first
+  };
+  window.addEventListener("mouseup", release, true);
+  window.addEventListener("pointerup", release, true);
+  window.addEventListener("blur", () => {
+    if (selecting) {
+      selecting = false;
+      setTimeout(copySelection, 0);
+    }
+  });
+  // Safety net: if the release was missed (e.g. let go outside the window), copy once the
+  // selection has stopped changing.
+  let settle: number | undefined;
+  term.onSelectionChange(() => {
+    clearTimeout(settle);
+    settle = window.setTimeout(() => {
+      if (!selecting) copySelection();
+    }, 250);
   });
   const fit = new FitAddon();
   const search = new SearchAddon();
@@ -432,6 +475,15 @@ function renderTabs() {
 }
 
 let shiftTipShown = false;
+/** Brief "Copied" badge in the corner of a pane, so a copy-on-select is visible. */
+function flashCopied(paneEl: HTMLElement) {
+  paneEl.querySelector(".copied-flash")?.remove();
+  const b = el("div", "copied-flash", "Copied");
+  paneEl.appendChild(b);
+  setTimeout(() => b.classList.add("out"), 700);
+  setTimeout(() => b.remove(), 1100);
+}
+
 function showShiftSelectTip() {
   if (shiftTipShown) return;
   shiftTipShown = true;
@@ -702,8 +754,39 @@ function chainFor(cfg: SessionConfig): SessionConfig[] {
   return out;
 }
 
+/** Remote Desktop opens in Windows' own client; HubTerm sets it up (and the SSH hop, if any). */
+async function openRdp(cfg: SessionConfig) {
+  const jump = cfg.jump_host_id ? library.sessions.find((s) => s.id === cfg.jump_host_id) : undefined;
+  if (cfg.jump_host_id && !jump) return toast("The jump host for this session was deleted — edit the session", "error");
+  let secrets: Record<string, string> = {};
+  if (jump) {
+    const got = await resolveSecrets(chainFor(jump));
+    if (!got) return;
+    secrets = got;
+  }
+  let password: string | null = null;
+  if (cfg.secret_source === "bitwarden" && cfg.bitwarden_item) {
+    try {
+      password = await bitwardenPassword(cfg.bitwarden_item);
+    } catch (e) {
+      if (errText(e) === "Bitwarden is locked") return;
+      toast(`Bitwarden: ${errText(e)} — Remote Desktop will ask instead`, "error");
+    }
+  }
+  toast(jump ? `Connecting to ${cfg.host} through ${jump.name}…` : `Opening Remote Desktop to ${cfg.host}…`);
+  try {
+    const msg = await invoke<string>("rdp_open", { sessionId: cfg.id, secrets, password });
+    if (jump) rememberSecrets(secrets);
+    toast(msg);
+  } catch (e) {
+    if (jump) forgetSecrets(chainFor(jump).map((c) => c.id));
+    toast(errText(e), "error");
+  }
+}
+
 async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string, string>) {
   if (cfg.kind === "local") return openLocal(cfg.local_shell, tab);
+  if (cfg.kind === "rdp") return openRdp(cfg);
   let secrets = known;
   if (!secrets) {
     // Reuse secrets from another open tab of the same session so a second tab doesn't ask again.
@@ -797,8 +880,8 @@ function renderTree() {
     for (const s of library.sessions.filter((x) => x.folder.split("/").filter(Boolean).join("/") === path).sort((a, b) => a.name.localeCompare(b.name))) {
       const n = openCount(s.id);
       const row = el("div", "node" + (n > 0 ? " open" : ""));
-      const meta = s.kind === "ssh" ? `${s.username ? s.username + "@" : ""}${s.host}` : "local";
-      row.append(el("span", "dot"), renderIcon(s.icon, s.kind === "ssh" ? "ssh" : "local"), el("span", "nm", s.name), el("span", "meta", meta));
+      const meta = s.kind === "local" ? "local" : `${s.kind === "rdp" ? "RDP " : ""}${s.username ? s.username + "@" : ""}${s.host}`;
+      row.append(el("span", "dot"), renderIcon(s.icon, s.kind), el("span", "nm", s.name), el("span", "meta", meta));
       row.title = `${s.name} — ${meta}${n ? ` (${n} open)` : ""}\nDouble-click to connect`;
       row.addEventListener("dblclick", () => void openSession(s));
       row.addEventListener("contextmenu", (e) => sessionMenu(e, s));
@@ -818,7 +901,7 @@ function renderTree() {
 function sessionMenu(e: MouseEvent, s: SessionConfig) {
   contextMenu(e, [
     { label: "Connect", run: () => void openSession(s) },
-    { label: "Connect in split", disabled: !activeTab || !!activeTab.editor || !!activeTab.tool, run: () => void openSession(s, activeTab ?? undefined) },
+    { label: "Connect in split", disabled: s.kind === "rdp" || !activeTab || !!activeTab.editor || !!activeTab.tool, run: () => void openSession(s, activeTab ?? undefined) },
     {
       label: "New tunnel through this server…",
       disabled: s.kind !== "ssh",
@@ -906,7 +989,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
     ? { ...existing }
     : { id: uid(), name: "", folder, kind: "ssh", host: "", port: 22, username: "", auth: "password", key_path: null, jump_host_id: null, startup_command: null, local_shell: null };
   const body = el("div");
-  const kind = sel([["ssh", "SSH"], ["local", "Local shell"]], c.kind);
+  const kind = sel([["ssh", "SSH"], ["rdp", "Remote Desktop (RDP)"], ["local", "Local shell"]], c.kind);
   const name = inp(c.name, "text", "e.g. QNAP NAS");
   let icon: unknown = c.icon ?? null;
   const iconPreview = el("span", "icon-current");
@@ -916,7 +999,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
   iconRow.append(iconPreview, iconBtn);
   const folderIn = inp(c.folder, "text", "e.g. Homelab/NAS (optional)");
   const host = inp(c.host, "text", "hostname or IP");
-  const port = inp(String(c.port || 22), "number");
+  const port = inp(String(c.port || (c.kind === "rdp" ? 3389 : 22)), "number");
   const user = inp(c.username);
   const auth = sel(
     [
@@ -957,16 +1040,54 @@ function editSession(existing: SessionConfig | null, folder = "") {
     if (picked) key.value = picked;
   });
   keyRow.append(key, browse);
-  const jump = sel([["", "None"], ...library.sessions.filter((s) => s.kind === "ssh" && s.id !== c.id).map((s) => [s.id, s.name] as [string, string])], c.jump_host_id ?? "");
+  const jump = sel([["", "None (connect directly)"], ...library.sessions.filter((s) => s.kind === "ssh" && s.id !== c.id).map((s) => [s.id, s.name] as [string, string])], c.jump_host_id ?? "");
   const startup = inp(c.startup_command ?? "", "text", "run after login (optional)");
   const shellSel = sel(shells.map((s) => [s.id, s.name] as [string, string]), c.local_shell ?? shells[0]?.id ?? "");
   const sourceField = field("Password from", sourceRow);
-  const sshRows = [field("Host", host), field("Port", port), field("User", user), field("Auth", auth), field("Key file", keyRow), sourceField, agentNote, agentKeyField, field("Jump host", jump), field("Startup cmd", startup)];
+  // Remote Desktop options
+  const r: RdpOptions = { ...RDP_DEFAULTS, ...(c.rdp ?? {}) };
+  const check = (label: string, on: boolean) => {
+    const l = el("label", "check");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = on;
+    l.append(cb, document.createTextNode(" " + label));
+    return [l, cb] as const;
+  };
+  const display = sel([["fullscreen", "Full screen"], ["window", "Window"]], r.display);
+  const w = inp(String(r.width), "number");
+  const h = inp(String(r.height), "number");
+  w.style.width = h.style.width = "90px";
+  const sizeRow = el("div", "pair");
+  sizeRow.append(w, el("span", "dim", "×"), h);
+  const [multiL, multi] = check("Use all my monitors", r.multimon);
+  const [fitL, fit] = check("Resize the remote desktop with the window", r.fit);
+  const [clipL, clip] = check("Share clipboard (copy & paste both ways)", r.clipboard);
+  const [drivesL, drives] = check("Share this PC's drives", r.drives);
+  const [printL, printers] = check("Share printers", r.printers);
+  const [adminL, admin] = check("Admin / console session", r.admin);
+  const audio = sel([["local", "Play on this PC"], ["remote", "Play on the remote computer"], ["off", "Off"]], r.audio);
+  const shareBox = el("div", "checks");
+  shareBox.append(clipL, drivesL, printL);
+  const displayBox = el("div", "checks");
+  displayBox.append(display, multiL, fitL);
+  const rdpNote = el("div", "note", "Opens in Windows' Remote Desktop app. Leave “Password from” on Ask to type it there (it can remember it), or link a Bitwarden item. Pick a jump host to reach a PC behind an SSH server.");
+  const sizeField = field("Window size", sizeRow);
+  const rdpRows = [field("Display", displayBox), sizeField, field("Share", shareBox), field("Sound", audio), field("Session", adminL), rdpNote];
+
+  const hostF = field("Host", host);
+  const portF = field("Port", port);
+  const userF = field("User", user);
+  const authF = field("Auth", auth);
+  const keyF = field("Key file", keyRow);
+  const jumpF = field("Jump host", jump);
+  const startF = field("Startup cmd", startup);
+  const sshRows = [hostF, portF, userF, authF, keyF, sourceField, agentNote, agentKeyField, jumpF, startF];
   const localRows = [field("Shell", shellSel)];
-  body.append(field("Type", kind), field("Name", name), field("Icon", iconRow), field("Folder", folderIn), ...sshRows, ...localRows);
+  body.append(field("Type", kind), field("Name", name), field("Icon", iconRow), field("Folder", folderIn), ...sshRows, ...rdpRows, ...localRows);
   const showIcon = () => {
     iconPreview.innerHTML = "";
-    iconPreview.appendChild(renderIcon(icon, kind.value === "local" ? "local" : "ssh", 22));
+    iconPreview.appendChild(renderIcon(icon, kind.value as SessionConfig["kind"], 22));
   };
   showIcon();
   kind.addEventListener("change", showIcon);
@@ -977,10 +1098,26 @@ function editSession(existing: SessionConfig | null, folder = "") {
       showIcon();
     }
   });
+  let lastKind = kind.value;
   const sync = () => {
-    sshRows.forEach((r) => (r.style.display = kind.value === "ssh" ? "" : "none"));
-    localRows.forEach((r) => (r.style.display = kind.value === "local" ? "" : "none"));
-    if (kind.value === "ssh") {
+    const k = kind.value;
+    if (k !== lastKind) {
+      // Switch the usual port along with the type, unless it was customised.
+      if (k === "rdp" && port.value === "22") port.value = "3389";
+      if (k === "ssh" && port.value === "3389") port.value = "22";
+      lastKind = k;
+    }
+    sshRows.forEach((r) => (r.style.display = k === "ssh" ? "" : "none"));
+    rdpRows.forEach((r) => (r.style.display = k === "rdp" ? "" : "none"));
+    localRows.forEach((r) => (r.style.display = k === "local" ? "" : "none"));
+    if (k === "rdp") {
+      for (const f of [hostF, portF, userF, sourceField, jumpF]) f.style.display = "";
+      (sourceField.firstChild as HTMLElement).textContent = "Password from";
+      bwLabel.style.display = bwPick.style.display = source.value === "bitwarden" ? "" : "none";
+      sizeField.style.display = display.value === "window" ? "" : "none";
+      multiL.style.display = display.value === "window" ? "none" : "";
+    }
+    if (k === "ssh") {
       sshRows[4].style.display = auth.value === "key" ? "" : "none";
       sourceField.style.display = auth.value === "agent" ? "none" : "";
       agentNote.style.display = auth.value === "agent" ? "" : "none";
@@ -991,6 +1128,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
   };
   kind.addEventListener("change", sync);
   auth.addEventListener("change", sync);
+  display.addEventListener("change", sync);
   source.addEventListener("change", () => {
     sync();
     if (source.value === "bitwarden" && !bwItem) bwPick.click();
@@ -998,13 +1136,13 @@ function editSession(existing: SessionConfig | null, folder = "") {
   sync();
 
   modal(existing ? "Edit session" : "New session", body, () => {
-    c.kind = kind.value as "ssh" | "local";
+    c.kind = kind.value as SessionConfig["kind"];
     c.folder = folderIn.value.split(/[/\\]/).map((s) => s.trim()).filter(Boolean).join("/");
     c.host = host.value.trim();
-    c.port = parseInt(port.value, 10) || 22;
+    c.port = parseInt(port.value, 10) || (c.kind === "rdp" ? 3389 : 22);
     c.username = user.value.trim();
     c.auth = auth.value as "password" | "key" | "agent";
-    c.secret_source = source.value === "bitwarden" && c.auth !== "agent" ? "bitwarden" : null;
+    c.secret_source = source.value === "bitwarden" && (c.kind === "rdp" || c.auth !== "agent") ? "bitwarden" : null;
     c.bitwarden_item = c.secret_source ? bwItem : null;
     c.bitwarden_name = c.secret_source ? bwName : null;
     if (c.secret_source && !c.bitwarden_item) {
@@ -1017,7 +1155,28 @@ function editSession(existing: SessionConfig | null, folder = "") {
     c.local_shell = shellSel.value || null;
     c.icon = icon ?? null;
     c.agent_key = c.auth === "agent" && agentKey.value.trim() ? agentKey.value.trim() : null;
-    c.name = name.value.trim() || (c.kind === "ssh" ? `${c.username ? c.username + "@" : ""}${c.host}` : "Local shell");
+    if (c.kind === "rdp") {
+      c.auth = "password";
+      c.key_path = null;
+      c.startup_command = null;
+      c.rdp = {
+        display: display.value as RdpOptions["display"],
+        width: Math.min(7680, Math.max(640, parseInt(w.value, 10) || 1600)),
+        height: Math.min(4320, Math.max(480, parseInt(h.value, 10) || 900)),
+        multimon: multi.checked,
+        fit: fit.checked,
+        clipboard: clip.checked,
+        drives: drives.checked,
+        printers: printers.checked,
+        audio: audio.value as RdpOptions["audio"],
+        admin: admin.checked,
+      };
+      if (!/^[A-Za-z0-9._:%\[\]-]+$/.test(c.host)) {
+        toast("Enter the computer's name or IP address", "error");
+        return false;
+      }
+    } else c.rdp = null;
+    c.name = name.value.trim() || (c.kind === "local" ? "Local shell" : `${c.username ? c.username + "@" : ""}${c.host}`);
     if (c.kind === "ssh" && (!c.host || !c.username)) {
       toast("Host and user are required for SSH", "error");
       return false;
@@ -1214,6 +1373,8 @@ function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
         { label: "Import from a HubTerm file…", run: () => void importFile(libraryDeps) },
         { label: "Export all sessions…", run: () => void exportSessions(libraryDeps) },
         { label: "Restore a backup…", run: () => void restoreBackup(libraryDeps) },
+        { label: "Back up everything now", run: () => void backupNow() },
+        { label: "Restore from a backup file…", run: () => void restoreFromFile() },
         "-",
         { label: "Settings…", shortcut: "Ctrl+,", run: () => openTool("settings") },
         "-",
@@ -1339,6 +1500,12 @@ async function boot() {
     shellSelect.appendChild(o);
   }
   menuBar = buildMenus(shellSelect);
+  void initAutoBackup(async () => {
+    library = await invoke<Library>("library_get");
+    library.tunnels ??= [];
+    renderTree();
+    tunnelsView?.render();
+  });
   shellSelect.value = settings().defaultShell ?? shells[0]?.id ?? "";
   if (!shellSelect.value && shells[0]) shellSelect.value = shells[0].id;
   shellSelect.addEventListener("change", () => updateSettings({ defaultShell: shellSelect.value }));
@@ -1397,6 +1564,11 @@ async function boot() {
   await listen<HostKeyPrompt>("host-key-prompt", (ev) => askHostKey(ev.payload));
   await listen<TunnelStatus>("tunnel-status", (ev) => {
     const st = ev.payload;
+    if (st.id.startsWith("rdp-")) {
+      // Private tunnel behind a Remote Desktop window; only failures are worth a mention.
+      if (st.state === "error") toast(`Remote Desktop SSH hop failed: ${st.message}`, "error");
+      return;
+    }
     if (st.state === "running" || st.state === "reconnecting" || st.state === "starting") runningTunnels.add(st.id);
     else runningTunnels.delete(st.id);
     setTunnelBadge(runningTunnels.size);

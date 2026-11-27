@@ -1,6 +1,7 @@
 // App settings: model, persistence (settings.json via the backend) and the Settings tab.
 import { invoke } from "@tauri-apps/api/core";
 import type { ITheme } from "@xterm/xterm";
+import { renderAutoBackup } from "./autobackup";
 import { el, field, inp, sel, toast } from "./ui";
 
 export interface HighlightRule {
@@ -30,6 +31,8 @@ export interface Settings {
   rememberSecrets: "run" | "15m" | "never";
   sftpShowHidden: boolean;
   downloadDir: string | null;
+  /** Bumped when a default changes in a way existing settings files should pick up. */
+  settingsVersion: number;
 }
 
 export const DEFAULTS: Settings = {
@@ -41,7 +44,7 @@ export const DEFAULTS: Settings = {
   cursorStyle: "block",
   cursorBlink: true,
   scrollback: 10000,
-  copyOnSelect: false,
+  copyOnSelect: true,
   rightClickPaste: true,
   confirmCloseLive: true,
   defaultShell: null,
@@ -52,6 +55,7 @@ export const DEFAULTS: Settings = {
   rememberSecrets: "run",
   sftpShowHidden: false,
   downloadDir: null,
+  settingsVersion: 2,
 };
 
 const ansi = (a: string[]) => ({
@@ -122,9 +126,24 @@ export async function loadSettings(): Promise<Settings> {
   if (!("highlightEnabled" in stored) && ls("hl") === "off") stored.highlightEnabled = false;
   if (!("defaultShell" in stored) && ls("shell")) stored.defaultShell = ls("shell");
   if (!("sftpShowHidden" in stored) && ls("sftp-hidden") === "on") stored.sftpShowHidden = true;
+  // v0.8: copy-on-select is on by default (like MobaXterm / PuTTY). Earlier versions defaulted
+  // it to off and wrote that into settings.json on any save, so switch it on once.
+  let migrated = false;
+  if ((stored.settingsVersion ?? 1) < 2) {
+    stored.copyOnSelect = true;
+    stored.settingsVersion = 2;
+    migrated = Object.keys(stored).length > 2;
+  }
   current = { ...DEFAULTS, ...stored };
   applyUiTheme();
+  if (migrated) void invoke("settings_save", { settings: current }).catch(() => {});
   return current;
+}
+
+/** Re-reads settings.json (after a restore) and applies it everywhere. */
+export async function reloadSettings() {
+  await loadSettings();
+  for (const fn of listeners) fn(current);
 }
 
 let saveTimer: number | undefined;
@@ -399,6 +418,7 @@ export class SettingsView {
     mk("Export all sessions…", this.deps.exportSessions);
     mk("Restore a backup…", this.deps.restoreBackup);
     b.appendChild(btns);
+    renderAutoBackup(b);
 
     const about = this.section("About");
     about.appendChild(el("p", "dim", `HubTerm ${this.deps.version} · Terminal: xterm.js · SSH: russh · Icons: Material Design Icons (Pictogrammers)`));

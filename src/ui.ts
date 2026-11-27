@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 // Small shared UI helpers: toasts, modals, prompts, context menus.
 
 export const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -182,18 +183,32 @@ let clipChain: Promise<void> = Promise.resolve();
  * Copies text using Windows' native clipboard. Writes are queued so they land in the order they
  * were made — otherwise an earlier, slower write could overwrite a newer selection.
  */
-export function copyText(text: string): Promise<void> {
-  clipChain = clipChain
-    .then(async () => {
+/**
+ * Puts text on the Windows clipboard. Writes go through the app backend (which retries while
+ * another program holds the clipboard open) and happen in order. Resolves true on success;
+ * on failure shows why, once, and resolves false.
+ */
+export function copyText(text: string): Promise<boolean> {
+  const run = clipChain.then(async () => {
+    if (!text) return false;
+    try {
+      await invoke("clipboard_write", { text });
+      return true;
+    } catch (e) {
       try {
-        const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-        await writeText(text);
-      } catch {
         await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        toast(`Couldn't copy: ${errText(e) || "the clipboard is busy"}`, "error");
+        return false;
       }
-    })
-    .catch(() => {});
-  return clipChain;
+    }
+  });
+  clipChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 export async function readClipboard(): Promise<string> {

@@ -139,6 +139,10 @@ export async function ensureBitwarden(): Promise<boolean> {
   }
 }
 
+export async function bitwardenPassword(itemId: string): Promise<string> {
+  return bwPassword(itemId);
+}
+
 async function bwPassword(itemId: string): Promise<string> {
   try {
     return await invoke<string>("bw_password", { itemId });
