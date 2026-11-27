@@ -1,18 +1,28 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.6.2** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **0.7.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
 - Local shells auto-detected: PowerShell 7, Windows PowerShell, cmd, WSL, Git Bash (real ConPTY)
 - Session tree with folders, open-session indicators, context menu (connect / edit / duplicate / delete)
 - SSH: password (incl. keyboard-interactive) and private-key auth, jump hosts (ProxyJump chains)
-- Trust-on-first-use host keys; a changed key is refused with a clear warning
+- **Host key check** (v0.7): the first connection to a server shows its fingerprint and asks before trusting it; a
+  changed key shows old vs new and defaults to Cancel. Settings → Security → Trusted servers lists and forgets them
 - Session card printed above the shell prompt on every SSH connect
 - Quick-connect bar (`user@host[:port]`), multi-exec (keystrokes to all open terminals)
 - Output highlighting for errors / warnings / successes (toggle in toolbar)
-- Passwords and passphrases are never written to disk; they are kept in memory until HubTerm closes
+- Passwords and passphrases are never written to disk; Settings → Security → "Remember passwords" keeps them in
+  memory until HubTerm closes (default), for 15 minutes, or never
+- **Security hardening** (v0.7): file dialogs run in the app backend and the UI can only touch files you picked or
+  dropped; network (UNC) paths refused for keys and transfers; private keys never leave the backend; links in the
+  terminal open in your browser only after you confirm the address (http/https only); saved keys are locked to your
+  Windows user; imported sessions/tunnels are sanitised; limits on folder depth, tunnel connections and file sizes;
+  downloaded names that Windows treats specially (CON, NUL, COM1, hidden Unicode) are made safe
+- **Copy-on-select fix** (v0.7): text is copied once when the mouse button is released, in order — no more lost or
+  stale copies. In tmux/htop/vim (mouse mode) hold Shift while dragging
+- **Agent: only this key** (v0.7): pin a session to one key from the SSH agent (fingerprint or comment)
 - **Smarter prompts** (v0.4): key files are checked first and only passphrase-protected keys ask for one
 - **SSH agent login** (v0.4): Bitwarden desktop's SSH agent, 1Password, the Windows OpenSSH agent, or Pageant/MobAgent
 - **Save terminal output** (v0.6.2): Edit → Save output to text file… (Ctrl+Shift+S), the ⤓ on each pane, or

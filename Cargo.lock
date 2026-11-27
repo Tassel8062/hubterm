@@ -2169,7 +2169,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hubterm"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "hubterm-core",
@@ -2180,12 +2180,13 @@ dependencies = [
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "hubterm-core"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "futures",
