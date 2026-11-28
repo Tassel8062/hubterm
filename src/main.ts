@@ -7,7 +7,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
-import { $, askConfirm, askText, contextMenu, copyText, el, errText, field, inp, modal, readClipboard, sel, toast } from "./ui";
+import { $, askConfirm, askText, contextMenu, copyText, el, errText, field, inp, modal, readClipboard, sel, toast, staticHtml, tpl } from "./ui";
 import { SftpPanel, TransferEvent } from "./sftp";
 import type { CodeEditor } from "./editor";
 import { TunnelConfig, TunnelsView, TunnelStatus } from "./tunnels";
@@ -17,7 +17,7 @@ import { pickIcon, renderIcon } from "./icons";
 import { backupNow, initAutoBackup, restoreFromFile } from "./autobackup";
 import { exportSessions, importFile, importMobaXterm, LibraryDeps, restoreBackup } from "./library-io";
 import { MenuBar } from "./menubar";
-import { bitwardenPassword, ensureBitwarden, forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks } from "./secrets";
+import { ensureBitwarden, forgetSecrets, initBitwardenBadge, pickBitwardenItem, rememberSecrets, resolveSecrets, setSecretHooks, withBitwarden } from "./secrets";
 
 // ------------------------------------------------------------------ types
 
@@ -193,7 +193,7 @@ function sessionLabel(cfgId: string | null): string {
 
 function createPane(tab: Tab, backendId: string, title: string, cfgId: string | null, secrets: Record<string, string>): Pane {
   const elp = el("div", "pane");
-  elp.innerHTML = `<div class="pane-head"><span class="pane-title"></span><span class="pane-actions"><span class="save" title="Save output to a text file (Ctrl+Shift+S)">⤓</span><span class="x" title="Close pane">✕</span></span></div><div class="term"></div>`;
+  staticHtml(elp, tpl`<div class="pane-head"><span class="pane-title"></span><span class="pane-actions"><span class="save" title="Save output to a text file (Ctrl+Shift+S)">⤓</span><span class="x" title="Close pane">✕</span></span></div><div class="term"></div>`);
   (elp.querySelector(".pane-title") as HTMLElement).textContent = title;
 
   const st = settings();
@@ -448,7 +448,7 @@ function tabTitle(t: Tab): string {
 
 function renderTabs() {
   const bar = $("#tabs");
-  bar.innerHTML = "";
+  bar.replaceChildren();
   for (const t of tabs) {
     const tabEl = el("div", "tab" + (t === activeTab ? " active" : "") + (t.editor ? " editor" : ""));
     const dead = !t.editor && t.panes.length > 0 && t.panes.every((p) => !p.alive);
@@ -527,8 +527,7 @@ function askHostKey(p: HostKeyPrompt) {
     answered = true;
     void invoke("host_key_answer", { promptId: p.id, trust });
   };
-  modal(p.expected ? "Server key changed" : `Trust ${where}?`, body, () => (answer(true), true), p.expected ? "Trust the new key" : "Trust and connect", () => answer(false));
-  if (p.expected) (document.querySelector(".backdrop:last-child .actions button:not(.primary)") as HTMLButtonElement | null)?.focus();
+  modal(p.expected ? "Server key changed" : `Trust ${where}?`, body, () => (answer(true), true), p.expected ? "Trust the new key" : "Trust and connect", () => answer(false), { cautious: true });
 }
 
 /** Opens http(s) links from terminal output in the default browser, after showing the real address. */
@@ -731,7 +730,8 @@ function setTunnelBadge(n: number) {
 
 const INITIAL = { cols: 120, rows: 30 }; // corrected by FitAddon right after the pane is laid out
 
-async function openLocal(shellId: string | null, tab?: Tab) {
+/** Opens a local shell; resolves with its backend id, or null if it couldn't start. */
+async function openLocal(shellId: string | null, tab?: Tab): Promise<string | null> {
   try {
     const id = await invoke<string>("open_local", { shellId, ...INITIAL });
     const t = tab ?? newTab();
@@ -739,8 +739,10 @@ async function openLocal(shellId: string | null, tab?: Tab) {
     createPane(t, id, name, null, {});
     activate(t);
     renderTree();
+    return id;
   } catch (e) {
     toast("Could not start shell: " + errText(e), "error");
+    return null;
   }
 }
 
@@ -764,18 +766,10 @@ async function openRdp(cfg: SessionConfig) {
     if (!got) return;
     secrets = got;
   }
-  let password: string | null = null;
-  if (cfg.secret_source === "bitwarden" && cfg.bitwarden_item) {
-    try {
-      password = await bitwardenPassword(cfg.bitwarden_item);
-    } catch (e) {
-      if (errText(e) === "Bitwarden is locked") return;
-      toast(`Bitwarden: ${errText(e)} — Remote Desktop will ask instead`, "error");
-    }
-  }
+  if (cfg.secret_source === "bitwarden" && cfg.bitwarden_item && !(await ensureBitwarden())) return;
   toast(jump ? `Connecting to ${cfg.host} through ${jump.name}…` : `Opening Remote Desktop to ${cfg.host}…`);
   try {
-    const msg = await invoke<string>("rdp_open", { sessionId: cfg.id, secrets, password });
+    const msg = await withBitwarden<string>("rdp_open", { sessionId: cfg.id, secrets });
     if (jump) rememberSecrets(secrets);
     toast(msg);
   } catch (e) {
@@ -795,7 +789,7 @@ async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string,
     if (!secrets) return;
   }
   try {
-    const id = await invoke<string>("open_ssh", { sessionId: cfg.id, secrets, ...INITIAL });
+    const id = await withBitwarden<string>("open_ssh", { sessionId: cfg.id, secrets, ...INITIAL });
     const t = tab ?? newTab();
     createPane(t, id, cfg.name || `${cfg.username}@${cfg.host}`, cfg.id, secrets);
     activate(t);
@@ -815,7 +809,7 @@ async function reconnect(pane: Pane) {
   }
   try {
     pane.term.write("\r\n");
-    const id = await invoke<string>("open_ssh", { sessionId: cfg.id, secrets: pane.secrets, cols: pane.term.cols, rows: pane.term.rows });
+    const id = await withBitwarden<string>("open_ssh", { sessionId: cfg.id, secrets: pane.secrets, cols: pane.term.cols, rows: pane.term.rows });
     panesByBackend.delete(pane.backendId);
     sftp.forget(pane.backendId);
     pane.backendId = id;
@@ -851,7 +845,7 @@ function openCount(cfgId: string): number {
 
 function renderTree() {
   const root = $("#tree");
-  root.innerHTML = "";
+  root.replaceChildren();
   const folderSet = new Set<string>(library.folders);
   for (const s of library.sessions) {
     const parts = s.folder.split("/").filter(Boolean);
@@ -890,7 +884,7 @@ function renderTree() {
   };
   build(root, "");
   if (!library.sessions.length && !library.folders.length) {
-    root.innerHTML = `<div class="tree-empty">No saved sessions yet.<br>Click “＋ Session”, use Quick connect, or <a href="#" id="tree-import">import from MobaXterm</a>.</div>`;
+    staticHtml(root, tpl`<div class="tree-empty">No saved sessions yet.<br>Click “＋ Session”, use Quick connect, or <a href="#" id="tree-import">import from MobaXterm</a>.</div>`);
     root.querySelector("#tree-import")?.addEventListener("click", (ev) => {
       ev.preventDefault();
       void importMobaXterm(libraryDeps);
@@ -1086,7 +1080,7 @@ function editSession(existing: SessionConfig | null, folder = "") {
   const localRows = [field("Shell", shellSel)];
   body.append(field("Type", kind), field("Name", name), field("Icon", iconRow), field("Folder", folderIn), ...sshRows, ...rdpRows, ...localRows);
   const showIcon = () => {
-    iconPreview.innerHTML = "";
+    iconPreview.replaceChildren();
     iconPreview.appendChild(renderIcon(icon, kind.value as SessionConfig["kind"], 22));
   };
   showIcon();
@@ -1653,9 +1647,12 @@ async function boot() {
     runInShell: (command) => {
       void (async () => {
         const shell = shells.find((s) => s.id === "pwsh") ?? shells.find((s) => s.id === "powershell") ?? shells[0];
-        await openLocal(shell?.id ?? null);
-        const pane = focusedPane;
-        if (pane) setTimeout(() => void invoke("term_write", { id: pane.backendId, data: toB64(enc.encode(command + "\r")) }), 1200);
+        // Typed into the shell this opened — never whichever tab happens to have focus later.
+        const id = await openLocal(shell?.id ?? null);
+        if (!id) return;
+        setTimeout(() => {
+          if (panesByBackend.get(id)?.alive) void invoke("term_write", { id, data: toB64(enc.encode(command + "\r")) });
+        }, 1200);
       })();
     },
   });

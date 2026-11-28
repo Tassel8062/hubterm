@@ -3,6 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
+// Trusted Types: the CSP only lets HTML into the page through this policy, and only from the fixed
+// markup written in HubTerm's own code (never from server output, file names or settings).
+type TTPolicy = { createHTML(s: string): string };
+const ttPolicy: TTPolicy | null =
+  (window as unknown as { trustedTypes?: { createPolicy(n: string, p: { createHTML(s: string): string }): TTPolicy } }).trustedTypes?.createPolicy("hubterm-static", { createHTML: (s) => s }) ?? null;
+
+/** Tag for fixed markup: staticHtml(el, tpl`<b>…</b>`). Interpolation isn't possible by design. */
+export const tpl = (s: TemplateStringsArray): TemplateStringsArray => s;
+
+/** Sets fixed markup from HubTerm's source. Never pass text that came from outside. */
+export function staticHtml(target: HTMLElement, markup: TemplateStringsArray): void {
+  if (markup.length !== 1) throw new Error("staticHtml takes fixed markup only");
+  target.innerHTML = (ttPolicy ? ttPolicy.createHTML(markup[0]) : markup[0]) as string;
+}
+
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -35,7 +50,15 @@ export function humanSize(n: number): string {
 /**
  * Shows a modal dialog. `onOk` returns true to close. `onCancel` runs when dismissed without OK.
  */
-export function modal(title: string, body: HTMLElement, onOk: () => boolean | Promise<boolean>, okLabel = "Save", onCancel?: () => void): void {
+export interface ModalOptions {
+  /**
+   * For security decisions: Enter never confirms (it cancels), Cancel has focus, and the confirm
+   * button only becomes clickable after a moment, so a stray key press or click can't accept.
+   */
+  cautious?: boolean;
+}
+
+export function modal(title: string, body: HTMLElement, onOk: () => boolean | Promise<boolean>, okLabel = "Save", onCancel?: () => void, opts: ModalOptions = {}): void {
   const back = el("div", "backdrop");
   const box = el("div", "modal");
   const actions = el("div", "actions");
@@ -61,11 +84,25 @@ export function modal(title: string, body: HTMLElement, onOk: () => boolean | Pr
   box.addEventListener("keydown", (e) => {
     e.stopPropagation();
     if (e.key === "Escape") close(false);
-    if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "TEXTAREA") {
+    if (e.key !== "Enter") return;
+    if (opts.cautious) {
+      e.preventDefault();
+      close(false);
+      return;
+    }
+    // Enter in a text box or list confirms; on a focused button it just presses that button.
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "SELECT") {
       e.preventDefault();
       void submit();
     }
   });
+  if (opts.cautious) {
+    ok.disabled = true;
+    setTimeout(() => (ok.disabled = false), 1500);
+    cancel.focus();
+    return;
+  }
   const first = box.querySelector("input,select") as HTMLInputElement | null;
   if (first) {
     first.focus();

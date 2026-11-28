@@ -11,8 +11,10 @@ use std::sync::Mutex;
 /// `\\server\share\…`, `//server/…`, `\\?\UNC\…` and other `\\?\` device paths. Opening such a
 /// path makes Windows authenticate to the server, which can leak the user's login hash.
 pub fn is_network_path(p: &str) -> bool {
-    let t = p.trim();
-    t.starts_with("\\\\") || t.starts_with("//") || t.starts_with("\\??\\")
+    // Windows treats any two leading separators — `\\`, `//`, `/\`, `\/` — as a UNC or device path.
+    let t: Vec<char> = p.trim_start().chars().take(4).collect();
+    let sep = |c: Option<&char>| matches!(c, Some('\\') | Some('/'));
+    (sep(t.first()) && sep(t.get(1))) || (sep(t.first()) && t.get(1) == Some(&'?') && t.get(2) == Some(&'?'))
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -125,6 +127,12 @@ mod tests {
         assert!(is_network_path(r"\\?\UNC\evil\share\x"));
         assert!(is_network_path(r"\\?\C:\x"));
         assert!(!is_network_path(r"C:\Users\me\.ssh\id_ed25519"));
+        assert!(is_network_path(r"/\evil\s\id"));
+        assert!(is_network_path(r"\/evil/s/id"));
+        assert!(is_network_path(r" \\evil\s"));
+        assert!(is_network_path(r"\??\UNC\evil\s"));
+        assert!(is_network_path(r"\\.\pipe\x"));
+        assert!(!is_network_path("/home/me/.ssh/id"));
         let g = Grants::load(None);
         g.grant(Path::new(r"\\evil\share"));
         assert!(!g.allows(Path::new(r"\\evil\share\x")));

@@ -12,6 +12,11 @@ pub struct ShellInfo {
 fn on_path(name: &str) -> Option<String> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
+        // Relative PATH entries (".", "bin") would resolve against HubTerm's current folder —
+        // for a portable exe often Downloads, where files from servers land.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
@@ -36,13 +41,15 @@ pub fn detect() -> Vec<ShellInfo> {
         if let Some(p) = on_path("pwsh.exe") {
             out.push(shell("pwsh", "PowerShell 7", &p, &[]));
         }
-        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-        if Path::new(ps).exists() {
-            out.push(shell("powershell", "Windows PowerShell", ps, &[]));
+        let sys32 = std::path::PathBuf::from(std::env::var("SystemRoot").ok().filter(|r| Path::new(r).is_absolute()).unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+        let ps = sys32.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if ps.exists() {
+            out.push(shell("powershell", "Windows PowerShell", &ps.to_string_lossy(), &[]));
         }
-        out.push(shell("cmd", "Command Prompt", "cmd.exe", &[]));
-        if let Some(p) = on_path("wsl.exe") {
-            out.push(shell("wsl", "WSL (default distro)", &p, &[]));
+        out.push(shell("cmd", "Command Prompt", &sys32.join("cmd.exe").to_string_lossy(), &[]));
+        let wsl = sys32.join("wsl.exe");
+        if wsl.exists() {
+            out.push(shell("wsl", "WSL (default distro)", &wsl.to_string_lossy(), &[]));
         }
         for base in [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"] {
             if Path::new(base).exists() {

@@ -134,10 +134,24 @@ export async function loadSettings(): Promise<Settings> {
     stored.settingsVersion = 2;
     migrated = Object.keys(stored).length > 2;
   }
-  current = { ...DEFAULTS, ...stored };
+  current = clampSettings({ ...DEFAULTS, ...stored });
   applyUiTheme();
   if (migrated) void invoke("settings_save", { settings: current }).catch(() => {});
   return current;
+}
+
+/** Keeps numbers in sane ranges and drops malformed highlight rules (settings can come from a restored backup). */
+function clampSettings(s: Settings): Settings {
+  const num = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+  return {
+    ...s,
+    fontSize: num(s.fontSize, 6, 48, DEFAULTS.fontSize),
+    lineHeight: num(s.lineHeight, 0.8, 2.5, DEFAULTS.lineHeight),
+    scrollback: num(s.scrollback, 0, 200_000, DEFAULTS.scrollback),
+    highlightRules: Array.isArray(s.highlightRules)
+      ? s.highlightRules.filter((r) => r && typeof r.text === "string" && r.text.length <= 500 && typeof r.color === "string").slice(0, 100)
+      : [],
+  };
 }
 
 /** Re-reads settings.json (after a restore) and applies it everywhere. */
@@ -222,7 +236,7 @@ export class SettingsView {
   }
 
   render() {
-    this.root.innerHTML = "";
+    this.root.replaceChildren();
     const head = el("div", "tool-head");
     const title = el("div", "tool-title");
     title.append(el("h2", "", "Settings"), el("p", "", "Changes apply straight away and are saved automatically."));
@@ -240,7 +254,7 @@ export class SettingsView {
       const t = (TERM_THEMES[tt.value] ?? TERM_THEMES.hubterm).theme;
       swatches.style.background = t.background ?? "";
       swatches.style.color = t.foreground ?? "";
-      swatches.innerHTML = "";
+      swatches.replaceChildren();
       swatches.append(el("span", "", "admin@nas:~$ "));
       for (const c of ["red", "green", "yellow", "blue", "magenta", "cyan"] as const) {
         const s = el("span", "", "■ ");
@@ -299,7 +313,7 @@ export class SettingsView {
     this.check(h, "Built-in rules (error/failed → red, warning → yellow, success/ok → green)", "highlightDefaults");
     const rules = el("div", "rules");
     const drawRules = () => {
-      rules.innerHTML = "";
+      rules.replaceChildren();
       current.highlightRules.forEach((r, i) => {
         const row = el("div", "rule-row");
         const text = inp(r.text, "text", "word or pattern");
@@ -386,7 +400,7 @@ export class SettingsView {
     const hostsBox = el("div", "known-hosts");
     sec.appendChild(hostsBox);
     const drawHosts = async () => {
-      hostsBox.innerHTML = "";
+      hostsBox.replaceChildren();
       let hosts: { host: string; port: number; fingerprint: string }[] = [];
       try {
         hosts = await invoke("known_hosts_list");

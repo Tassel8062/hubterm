@@ -139,18 +139,19 @@ export async function ensureBitwarden(): Promise<boolean> {
   }
 }
 
-export async function bitwardenPassword(itemId: string): Promise<string> {
-  return bwPassword(itemId);
-}
-
-async function bwPassword(itemId: string): Promise<string> {
+/**
+ * Runs a backend command that may read passwords from Bitwarden (the backend fetches them for
+ * linked sessions; the UI never sees vault passwords). If the vault locked meanwhile, unlock and retry once.
+ */
+export async function withBitwarden<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   try {
-    return await invoke<string>("bw_password", { itemId });
+    return await invoke<T>(cmd, args);
   } catch (e) {
-    if (!errText(e).includes("locked")) throw e;
-    bwUnlocked = false; // session expired; unlock again and retry once
+    if (!errText(e).includes("Bitwarden is locked")) throw e;
+    bwUnlocked = false;
+    setBadge("locked");
     if (!(await ensureBitwarden())) throw new Error("Bitwarden is locked");
-    return invoke<string>("bw_password", { itemId });
+    return invoke<T>(cmd, args);
   }
 }
 
@@ -166,12 +167,12 @@ export async function pickBitwardenItem(initialQuery: string): Promise<{ id: str
     let seq = 0;
     const search = async () => {
       const mine = ++seq;
-      list.innerHTML = "";
+      list.replaceChildren();
       list.appendChild(el("div", "dim", "Searching…"));
       try {
         const items = await invoke<BwItem[]>("bw_search", { query: q.value.trim() });
         if (mine !== seq) return;
-        list.innerHTML = "";
+        list.replaceChildren();
         if (!items.length) list.appendChild(el("div", "dim", "No login items found."));
         for (const it of items) {
           const row = el("div", "bw-row");
@@ -188,7 +189,7 @@ export async function pickBitwardenItem(initialQuery: string): Promise<{ id: str
           list.appendChild(row);
         }
       } catch (e) {
-        if (mine === seq) list.innerHTML = `<div class="error-text">${errText(e).replace(/</g, "&lt;")}</div>`;
+        if (mine === seq) list.replaceChildren(el("div", "error-text", errText(e)));
       }
     };
     let t: number | undefined;
@@ -233,16 +234,12 @@ export async function resolveSecrets(chain: SecretCfg[]): Promise<Record<string,
       continue;
     }
     if (c.secret_source === "bitwarden" && c.bitwarden_item) {
-      try {
-        out[c.id] = await bwPassword(c.bitwarden_item);
-        continue;
-      } catch (e) {
-        if (errText(e) === "Bitwarden is locked") return undefined;
-        toast(`Bitwarden: ${errText(e)} — asking instead`, "error");
-      }
+      // Filled in by the backend when connecting; just make sure the vault is open.
+      if (!(await ensureBitwarden())) return undefined;
+      continue;
     }
     if (c.auth === "key") {
-      const needs = await invoke<boolean>("key_needs_passphrase", { path: c.key_path ?? "" }).catch(() => true);
+      const needs = await invoke<boolean>("key_needs_passphrase", { sessionId: c.id }).catch(() => true);
       if (!needs) {
         out[c.id] = "";
         continue;

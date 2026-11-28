@@ -732,6 +732,10 @@ impl client::Handler for ClientHandler {
         let Some(fwd) = self.forwards.clone() else { return Ok(()) }; // dropping `reply` rejects
         let target = fwd.targets.lock().unwrap_or_else(|e| e.into_inner()).get(&connected_port).cloned();
         if let Some(target) = target {
+            // Same cap as local tunnels: a server can't make this PC open endless connections.
+            if fwd.stats.active.load(Ordering::Relaxed) >= MAX_TUNNEL_CONNECTIONS {
+                return Ok(()); // dropping `reply` rejects
+            }
             reply.accept().await;
             tunnels::spawn_remote_forward(channel.into_stream(), target, fwd.stats.clone());
         }

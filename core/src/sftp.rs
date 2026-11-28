@@ -92,11 +92,34 @@ fn safe_local_name(name: &str) -> Result<String> {
     if reserved {
         cleaned.insert(0, '_');
     }
+    // Files Explorer acts on just by showing a folder (they can point it at a network share and
+    // leak your Windows login hash). Renamed so they're kept as plain data.
+    let lower = cleaned.to_lowercase();
+    let trigger = lower == "desktop.ini"
+        || [".scf", ".url", ".lnk", ".library-ms", ".searchconnector-ms"].iter().any(|x| lower.ends_with(x));
+    if trigger {
+        cleaned.push_str(".txt");
+    }
     Ok(cleaned)
+}
+
+/// Marks a downloaded file as coming from another computer ("Mark of the Web"), like a browser
+/// download, so Windows SmartScreen and Office Protected View check it before it runs or opens.
+fn mark_from_internet(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        let _ = std::fs::write(std::path::PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Folder depth limit for recursive operations, so a server can't make us recurse forever.
 const MAX_DEPTH: u32 = 64;
+/// Most files + folders one download may create.
+const MAX_DOWNLOAD_ITEMS: u64 = 250_000;
 
 pub async fn home(sftp: &SftpSession) -> Result<String> {
     Ok(sftp.canonicalize(".").await?)
@@ -199,11 +222,13 @@ pub struct Progress<'a> {
     pub cancel: Arc<AtomicBool>,
     pub emit: &'a (dyn Fn(&TransferEvent) + Send + Sync),
     last: Instant,
+    /// Files and folders created so far (a server could offer endless ones).
+    items: u64,
 }
 
 impl<'a> Progress<'a> {
     pub fn new(ev: TransferEvent, cancel: Arc<AtomicBool>, emit: &'a (dyn Fn(&TransferEvent) + Send + Sync)) -> Self {
-        Progress { ev, cancel, emit, last: Instant::now() - Duration::from_secs(1) }
+        Progress { ev, cancel, emit, last: Instant::now() - Duration::from_secs(1), items: 0 }
     }
     fn add(&mut self, n: u64) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
@@ -292,6 +317,10 @@ fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, p
         if depth > MAX_DEPTH {
             bail!("folders nested too deeply under {remote}");
         }
+        progress.items += 1;
+        if progress.items > MAX_DOWNLOAD_ITEMS {
+            bail!("stopped after {MAX_DOWNLOAD_ITEMS} files and folders — download smaller parts");
+        }
         let meta = sftp.metadata(remote).await.with_context(|| format!("cannot open {remote}"))?;
         if meta.is_dir() {
             std::fs::create_dir(target).with_context(|| format!("cannot create {}", target.display()))?;
@@ -331,6 +360,8 @@ fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, p
         if result.is_err() {
             drop(dst);
             let _ = std::fs::remove_file(target); // don't leave half-written files behind
+        } else {
+            mark_from_internet(target);
         }
         result
     })
@@ -403,6 +434,9 @@ mod tests {
 
     #[test]
     fn unsafe_names_rejected() {
+        assert_eq!(safe_local_name("desktop.ini").unwrap(), "desktop.ini.txt");
+        assert_eq!(safe_local_name("Share.URL").unwrap(), "Share.URL.txt");
+        assert_eq!(safe_local_name("notes.txt").unwrap(), "notes.txt");
         assert!(safe_local_name("..").is_err());
         assert!(safe_local_name("a/b").is_err());
         assert!(safe_local_name("a\\b").is_err());

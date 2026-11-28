@@ -1,7 +1,7 @@
 // SFTP file browser shown in the left sidebar for the focused SSH session.
 import { invoke } from "@tauri-apps/api/core";
 import { settings, updateSettings } from "./settings";
-import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast, copyText } from "./ui";
+import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast, copyText, staticHtml, tpl } from "./ui";
 
 export interface RemoteEntry {
   name: string;
@@ -90,7 +90,7 @@ export class SftpPanel {
   private dropTarget: string | null = null;
 
   constructor(private root: HTMLElement, private host: SftpHost) {
-    this.empty.innerHTML = `<div>📂</div><p>Open or focus an SSH session to browse its files here.</p><p class="hint">Files can be dragged in from Windows to upload.</p>`;
+    staticHtml(this.empty, tpl`<div>📂</div><p>Open or focus an SSH session to browse its files here.</p><p class="hint">Files can be dragged in from Windows to upload.</p>`);
     const bar = el("div", "sftp-bar");
     const btn = (label: string, title: string, run: () => void) => {
       const b = el("button", "icon", label);
@@ -144,7 +144,7 @@ export class SftpPanel {
       if (entry) this.activate(entry);
     });
 
-    this.drop.innerHTML = `<div class="sftp-drop-inner">⤒ Drop to upload<br><span></span></div>`;
+    staticHtml(this.drop, tpl`<div class="sftp-drop-inner">⤒ Drop to upload<br><span></span></div>`);
     this.main.append(this.hostLabel, bar, this.pathInput, this.list, this.status, this.drop);
     this.root.append(this.empty, this.main, this.transferBox);
     this.render();
@@ -271,7 +271,7 @@ export class SftpPanel {
 
   private renderList() {
     const v = this.view();
-    this.list.innerHTML = "";
+    this.list.replaceChildren();
     this.renderStatus();
     if (!v) return;
     if (!v.ready) {
@@ -291,7 +291,7 @@ export class SftpPanel {
     }
     if (v.cwd && v.cwd !== "/") {
       const up = el("div", "sftp-row up");
-      up.innerHTML = `<span class="ic">↰</span><span class="nm">..</span>`;
+      staticHtml(up, tpl`<span class="ic">↰</span><span class="nm">..</span>`);
       up.dataset.dir = parentOf(v.cwd);
       this.list.appendChild(up);
     }
@@ -556,7 +556,7 @@ export class SftpPanel {
       this.transferBox.prepend(head);
     }
     const active = [...this.transfers.values()].filter((t) => !t.ev.finished).length;
-    head.innerHTML = "";
+    head.replaceChildren();
     head.append(el("span", "", active ? `Transfers (${active} active)` : "Transfers"));
     const clear = el("button", "icon", "Clear");
     clear.title = "Clear finished transfers";
@@ -572,7 +572,7 @@ export class SftpPanel {
     const { ev, row } = t;
     const pct = ev.total_bytes ? Math.min(100, Math.round((ev.done_bytes / ev.total_bytes) * 100)) : ev.finished ? 100 : 0;
     row.className = "xfer" + (ev.error ? " failed" : ev.finished ? " done" : "");
-    row.innerHTML = "";
+    row.replaceChildren();
     const top = el("div", "xfer-top");
     top.append(el("span", "xfer-dir", ev.direction === "upload" ? "⤒" : "⤓"), el("span", "xfer-name", ev.name));
     const right = el("span", "xfer-right");

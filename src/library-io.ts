@@ -53,7 +53,7 @@ function prefixFolder(f: string, root: string): string {
  * Adds `incoming` sessions to `lib`, skipping ones already there (same host/port/user) and
  * re-pointing jump-host links at the existing copies. Returns how many were added/skipped.
  */
-function merge(lib: Lib, incoming: Session[], folders: string[], tunnels: Tunnel[] = []): { added: number; skipped: number } {
+function merge(lib: Lib, incoming: Session[], folders: string[], tunnels: Tunnel[] = []): { added: number; skipped: number; droppedTunnels: number } {
   const remap = new Map<string, string>();
   const toAdd: Session[] = [];
   let skipped = 0;
@@ -67,11 +67,44 @@ function merge(lib: Lib, incoming: Session[], folders: string[], tunnels: Tunnel
   for (const s of toAdd) if (s.jump_host_id && remap.has(s.jump_host_id)) s.jump_host_id = remap.get(s.jump_host_id)!;
   lib.sessions.push(...toAdd);
   for (const f of folders) if (f && !lib.folders.includes(f)) lib.folders.push(f);
+  let droppedTunnels = 0;
   for (const t of tunnels) {
     if (lib.tunnels.some((x) => x.id === t.id)) continue;
+    // A file shouldn't be able to hang a tunnel that opens a port on the server (remote / -R)
+    // onto one of *your* existing, logged-in sessions. Add such tunnels again yourself.
+    if (remap.has(t.session_id) && (t as { kind?: string }).kind === "remote") {
+      droppedTunnels++;
+      continue;
+    }
     lib.tunnels.push({ ...t, session_id: remap.get(t.session_id) ?? t.session_id });
   }
-  return { added: toAdd.length, skipped };
+  return { added: toAdd.length, skipped, droppedTunnels };
+}
+
+/**
+ * Startup commands are typed into the server when you connect, and a Bitwarden link makes HubTerm
+ * send that vault password to the session's server. Both are only kept for files you made yourself.
+ */
+export function personalCheckbox(parent: HTMLElement, startup: number, bitwarden: number): HTMLInputElement | null {
+  if (!startup && !bitwarden) return null;
+  const parts = [startup ? `${startup} startup command${startup === 1 ? "" : "s"}` : "", bitwarden ? `${bitwarden} Bitwarden link${bitwarden === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
+  const row = el("label", "set-check");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  row.append(cb, el("span", "", `Keep the ${parts} — tick only if this file is your own`));
+  parent.append(row, el("div", "note", "A file from someone else could run commands on your servers or send a vault password to a server of theirs."));
+  return cb;
+}
+
+export function stripPersonal(lib: { sessions: Session[] }) {
+  for (const s of lib.sessions) {
+    const x = s as Session & Record<string, unknown>;
+    x.startup_command = null;
+    x.secret_source = null;
+    x.bitwarden_item = null;
+    x.bitwarden_name = null;
+    x.agent_key = null;
+  }
 }
 
 // ------------------------------------------------------------------ MobaXterm
@@ -94,10 +127,10 @@ export async function importMobaXterm(deps: LibraryDeps) {
   } catch (e) {
     return toast(errText(e), "error");
   }
-  if (parsed) showMobaPreview(deps, parsed);
+  if (parsed) showMobaPreview(deps, parsed, choice !== null);
 }
 
-function showMobaPreview(deps: LibraryDeps, parsed: MobaImport) {
+function showMobaPreview(deps: LibraryDeps, parsed: MobaImport, ownMoba: boolean) {
   const lib = deps.get();
   const gatewayIds = new Set(parsed.sessions.map((s) => s.jump_host_id).filter(Boolean) as string[]);
   const regular = parsed.sessions.filter((s) => !gatewayIds.has(s.id) || !s.name.startsWith("Jump "));
@@ -137,6 +170,10 @@ function showMobaPreview(deps: LibraryDeps, parsed: MobaImport) {
     body.appendChild(sk);
   }
   for (const w of parsed.warnings ?? []) body.appendChild(el("div", "warn-text", "⚠ " + w));
+  const startups = parsed.sessions.filter((s) => (s as Session & { startup_command?: string | null }).startup_command).length;
+  const keepCmds = personalCheckbox(body, startups, 0);
+  // MobaXterm's own settings on this PC are yours; a file from elsewhere has to be ticked.
+  if (keepCmds) keepCmds.checked = ownMoba;
   body.appendChild(el("div", "note", "Passwords aren't imported (MobaXterm encrypts them). Sessions with a key file keep using it — .ppk keys work as they are."));
 
   modal(
@@ -156,6 +193,7 @@ function showMobaPreview(deps: LibraryDeps, parsed: MobaImport) {
       }
       if (!chosen.size) return (toast("Nothing selected"), false);
       const incoming = parsed.sessions.filter((s) => chosen.has(s.id)).map((s) => ({ ...s, folder: prefixFolder(s.folder, root) }));
+      if (!keepCmds?.checked) stripPersonal({ sessions: incoming });
       const folders = parsed.folders.map((f) => prefixFolder(f, root)).filter((f) => incoming.some((s) => inFolder(s.folder, f)));
       const next = structuredClone(deps.get());
       const r = merge(next, incoming, folders);
@@ -202,11 +240,13 @@ export async function exportSessions(deps: LibraryDeps, folder?: string) {
 export async function importFile(deps: LibraryDeps) {
   let incoming: Lib;
   let warnings: string[] = [];
+  let personal = { startup: 0, bitwarden: 0 };
   try {
-    const picked = await invoke<{ library: Lib; warnings: string[] } | null>("library_import_pick");
+    const picked = await invoke<{ library: Lib; warnings: string[]; startup_commands: number; bitwarden_links: number } | null>("library_import_pick");
     if (!picked) return;
     incoming = picked.library;
     warnings = picked.warnings;
+    personal = { startup: picked.startup_commands, bitwarden: picked.bitwarden_links };
   } catch (e) {
     return toast(errText(e), "error");
   }
@@ -221,11 +261,14 @@ export async function importFile(deps: LibraryDeps) {
   );
   const body = el("div");
   for (const w of warnings) body.appendChild(el("div", "warn-text", "⚠ " + w));
-  body.append(el("p", "", `The file has ${incoming.sessions.length} session(s) and ${incoming.tunnels.length} tunnel(s). You have ${current.sessions.length} now.`), field("How", mode), el("div", "note", "A backup of your current sessions is made first either way (Restore a backup… to undo)."));
+  body.append(el("p", "", `The file has ${incoming.sessions.length} session(s) and ${incoming.tunnels.length} tunnel(s). You have ${current.sessions.length} now.`), field("How", mode));
+  const keepPersonal = personalCheckbox(body, personal.startup, personal.bitwarden);
+  body.append(el("div", "note", "A backup of your current sessions is made first either way (Restore a backup… to undo)."));
   modal(
     "Import sessions",
     body,
     async () => {
+      if (!keepPersonal?.checked) stripPersonal(incoming);
       if (mode.value === "replace") {
         await deps.set({ folders: incoming.folders ?? [], sessions: incoming.sessions, tunnels: incoming.tunnels }, true);
         toast(`Replaced with ${incoming.sessions.length} sessions`);
@@ -234,6 +277,7 @@ export async function importFile(deps: LibraryDeps) {
         const r = merge(next, incoming.sessions, incoming.folders ?? [], incoming.tunnels);
         await deps.set(next, true);
         toast(`Added ${r.added} session${r.added === 1 ? "" : "s"}${r.skipped ? `, ${r.skipped} already existed` : ""}`);
+        if (r.droppedTunnels) toast(`${r.droppedTunnels} remote tunnel(s) for servers you already had were not imported — add them in Tunnels if you want them`);
       }
       return true;
     },

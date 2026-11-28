@@ -1,6 +1,7 @@
 // SSH tunnel manager tab: saved port forwards with start/stop and live status.
 import { invoke } from "@tauri-apps/api/core";
-import { askConfirm, el, errText, field, humanSize, inp, modal, sel, toast, copyText } from "./ui";
+import { withBitwarden } from "./secrets";
+import { askConfirm, el, errText, field, humanSize, inp, modal, sel, toast, copyText, staticHtml, tpl } from "./ui";
 
 export interface TunnelConfig {
   id: string;
@@ -94,17 +95,17 @@ export class TunnelsView {
   }
 
   render() {
-    this.list.innerHTML = "";
+    this.list.replaceChildren();
     const tunnels = this.deps.tunnels();
     if (!tunnels.length) {
       const empty = el("div", "tun-empty");
-      empty.innerHTML = `<p><b>No tunnels yet.</b></p>
+      staticHtml(empty, tpl`<p><b>No tunnels yet.</b></p>
         <p>Examples of what they're for:</p>
         <ul>
           <li><b>Local</b> — open your NAS admin page at <code>http://localhost:8080</code> through SSH, without exposing it to the network.</li>
           <li><b>SOCKS</b> — browse as if you were at home: point a browser's proxy at <code>127.0.0.1:1080</code>.</li>
           <li><b>Remote</b> — let the server reach a service on this PC (e.g. a dev web server).</li>
-        </ul>`;
+        </ul>`);
       this.list.appendChild(empty);
       return;
     }
@@ -160,7 +161,7 @@ export class TunnelsView {
     try {
       this.statuses.set(t.id, { id: t.id, state: "starting", message: null, listen: null, active: 0, total: 0, bytes_up: 0, bytes_down: 0 });
       this.render();
-      await invoke("tunnel_start", { tunnelId: t.id, secrets });
+      await withBitwarden("tunnel_start", { tunnelId: t.id, secrets });
     } catch (e) {
       this.statuses.delete(t.id);
       this.render();

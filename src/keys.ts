@@ -109,7 +109,7 @@ export class KeysView {
   private renderResult() {
     const loadedFrom = this.loadedFrom;
     const r = this.result;
-    r.innerHTML = "";
+    r.replaceChildren();
     const k = this.key;
     if (!k) {
       r.appendChild(el("div", "key-hint", "Your public key will appear here. The public key is safe to share; the private key stays on this PC."));

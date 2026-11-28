@@ -198,7 +198,14 @@ pub async fn install_public_key(sftp: &SftpSession, public_line: &str) -> Result
         if meta.size.unwrap_or(0) > 1024 * 1024 {
             bail!("{file} is unexpectedly large (over 1 MB) — not changing it");
         }
-        String::from_utf8_lossy(&sftp.read(file.as_str()).await.with_context(|| format!("cannot read {file}"))?).into_owned()
+        // Read at most 1 MB + 1 byte, whatever size the server claimed.
+        let mut f = sftp.open(file.as_str()).await.with_context(|| format!("cannot read {file}"))?;
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut tokio::io::AsyncReadExt::take(&mut f, 1024 * 1024 + 1), &mut bytes).await.with_context(|| format!("cannot read {file}"))?;
+        if bytes.len() > 1024 * 1024 {
+            bail!("{file} is unexpectedly large (over 1 MB) — not changing it");
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     } else {
         String::new()
     };

@@ -1,6 +1,7 @@
 // Scheduled backups to a folder you pick (OneDrive, a NAS share, a USB drive) and restoring them.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { personalCheckbox } from "./library-io";
 import { reloadSettings } from "./settings";
 import { askConfirm, el, errText, field, modal, sel, toast } from "./ui";
 
@@ -25,6 +26,8 @@ interface RestorePreview {
   tunnels: number;
   known_hosts: number;
   has_settings: boolean;
+  startup_commands: number;
+  bitwarden_links: number;
 }
 
 let reloadLibrary: () => Promise<void> = async () => {};
@@ -83,7 +86,7 @@ export function renderAutoBackup(parent: HTMLElement) {
   btns.append(now, restore);
   box.append(
     el("h4", "", "Automatic backups"),
-    el("p", "dim", "Copies your sessions, folders, tunnels, settings and trusted servers into one file in a folder you choose — e.g. OneDrive or a NAS share — so they survive a new PC. Older HubTerm backup files there are tidied up."),
+    el("p", "dim", "Copies your sessions, folders, tunnels, settings and trusted servers into one file in a folder you choose — e.g. OneDrive or a NAS share — so they survive a new PC. The file lists your servers, user names and key file locations (never passwords), so pick a folder only you can read. Only this PC’s older backups there are tidied up."),
     field("Backup folder", folderRow),
     enabledRow,
     field("How often", every),
@@ -179,7 +182,9 @@ export async function restoreFromFile() {
   };
   const sessions = opt(`Sessions, folders and tunnels (${preview.sessions} sessions, ${preview.folders} folders, ${preview.tunnels} tunnels) — replaces your current ones`, true);
   const settings = opt("Settings", preview.has_settings, !preview.has_settings);
-  const hosts = opt(`Trusted servers (${preview.known_hosts}) — added to your current list`, preview.known_hosts > 0, preview.known_hosts === 0);
+  const hosts = opt(`Trusted servers (${preview.known_hosts}) — new ones are added; keys you already trust are never replaced`, preview.known_hosts > 0, preview.known_hosts === 0);
+  // Unticked by default: a backup folder on a share or cloud drive may be writable by others.
+  const keepPersonal = personalCheckbox(body, preview.startup_commands, preview.bitwarden_links);
   body.appendChild(el("p", "dim", "Your current sessions are kept as an automatic backup first (File → Restore a backup… undoes this)."));
   modal(
     "Restore from backup",
@@ -188,7 +193,7 @@ export async function restoreFromFile() {
       if (!sessions.checked && !settings.checked && !hosts.checked) return (toast("Nothing selected"), false);
       if (sessions.checked && !(await askConfirm("Replace sessions", `Replace your current sessions with the ${preview.sessions} in this backup?`, "Replace"))) return false;
       try {
-        const warnings = await invoke<string[]>("backup_restore_apply", { token: preview.token, sessions: sessions.checked, settings: settings.checked, knownHosts: hosts.checked });
+        const warnings = await invoke<string[]>("backup_restore_apply", { token: preview.token, sessions: sessions.checked, settings: settings.checked, knownHosts: hosts.checked, keepPersonal: keepPersonal?.checked ?? false });
         if (sessions.checked) await reloadLibrary();
         if (settings.checked) await reloadSettings();
         toast("Backup restored");

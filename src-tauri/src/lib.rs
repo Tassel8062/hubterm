@@ -70,6 +70,9 @@ struct AppState {
     manager: Arc<Manager>,
     bitwarden: Arc<Bitwarden>,
     grants: Arc<Grants>,
+    /// Private key files picked or saved in the Keys tool. Kept apart from `grants` so a key can
+    /// never be used as an upload source.
+    key_grants: Arc<Grants>,
     /// Keys generated or opened this run, by id, so they can be saved without passing through the UI.
     keys: Mutex<HashMap<String, KeyInfo>>,
     library_path: PathBuf,
@@ -130,17 +133,57 @@ fn open_local(state: State<AppState>, shell_id: Option<String>, cols: u16, rows:
     state.manager.open_local(shell_id.as_deref(), cols, rows).map_err(err)
 }
 
+/// Adds the passwords / passphrases of Bitwarden-linked sessions along the connection chain that
+/// starts at `start` (the session, then its jump hosts). Vault passwords are fetched here and
+/// never pass through the UI, and only items linked from saved sessions can be read.
+async fn with_bitwarden(state: &AppState, library: &Library, start: &str, mut secrets: HashMap<String, String>) -> Result<HashMap<String, String>, String> {
+    let mut wanted = vec![];
+    let mut cur = Some(start.to_string());
+    for _ in 0..8 {
+        let Some(id) = cur.take() else { break };
+        let Some(cfg) = library.find(&id) else { break };
+        let linked = cfg.secret_source.as_deref() == Some("bitwarden") && cfg.auth != hubterm_core::AuthMethod::Agent;
+        if let Some(item) = cfg.bitwarden_item.clone().filter(|i| linked && !i.is_empty()) {
+            if secrets.get(&cfg.id).map_or(true, |s| s.is_empty()) {
+                wanted.push((cfg.id.clone(), cfg.name.clone(), item));
+            }
+        }
+        cur = cfg.jump_host_id.clone().filter(|j| !j.is_empty());
+    }
+    if wanted.is_empty() {
+        return Ok(secrets);
+    }
+    let bw = state.bitwarden.clone();
+    let got = blocking(move || {
+        let mut out = vec![];
+        for (id, name, item) in wanted {
+            let pw = bw.password(&item).map_err(|e| {
+                let e = e.to_string();
+                if e.contains("locked") { e } else { format!("Bitwarden ({name}): {e}") }
+            })?;
+            out.push((id, pw));
+        }
+        Ok(out)
+    })
+    .await?;
+    secrets.extend(got);
+    Ok(secrets)
+}
+
 #[tauri::command]
 async fn open_ssh(state: State<'_, AppState>, session_id: String, secrets: HashMap<String, String>, cols: u16, rows: u16) -> Result<String, String> {
     let library = lock(&state.library).clone();
+    let secrets = with_bitwarden(&state, &library, &session_id, secrets).await?;
     state.manager.open_ssh(library, &session_id, secrets, cols, rows).map_err(err)
 }
 
-/// Opens a Remote Desktop session in Windows' own client. `password` (from Bitwarden) is handed
-/// over through Windows Credential Manager for this connection only.
+/// Opens a Remote Desktop session in Windows' own client. A Bitwarden password is handed over
+/// through Windows Credential Manager for this connection only.
 #[tauri::command]
-async fn rdp_open(state: State<'_, AppState>, session_id: String, secrets: HashMap<String, String>, password: Option<String>) -> Result<String, String> {
+async fn rdp_open(state: State<'_, AppState>, session_id: String, secrets: HashMap<String, String>) -> Result<String, String> {
     let library = lock(&state.library).clone();
+    let mut secrets = with_bitwarden(&state, &library, &session_id, secrets).await?;
+    let password = secrets.remove(&session_id);
     let rdp_dir = state.settings_path.parent().map(|d| d.join("rdp")).ok_or("no config folder")?;
     rdp_launch::open(state.manager.clone(), rdp_launch::Launch { library, session_id, secrets, password, rdp_dir }).await.map_err(err)
 }
@@ -313,6 +356,9 @@ fn cancel_transfer(state: State<AppState>, transfer_id: String) {
 /// folder the person picked.
 #[tauri::command]
 fn reveal_path(app: AppHandle, state: State<AppState>, path: String) -> Result<(), String> {
+    if is_network_path(&path) || path.contains('"') {
+        return Err("can't show that file".into());
+    }
     let p = PathBuf::from(&path);
     let in_downloads = app.path().download_dir().ok().and_then(|d| std::fs::canonicalize(d).ok()).zip(std::fs::canonicalize(&p).ok()).is_some_and(|(d, f)| f.starts_with(d));
     if !p.exists() || !(in_downloads || state.grants.allows(&p)) || is_network_path(&path) || path.contains('"') {
@@ -346,8 +392,10 @@ fn open_link(url: String) -> Result<(), String> {
 // --------------------------------------------------------------- tunnels
 
 #[tauri::command]
-fn tunnel_start(state: State<AppState>, tunnel_id: String, secrets: HashMap<String, String>) -> Result<(), String> {
+async fn tunnel_start(state: State<'_, AppState>, tunnel_id: String, secrets: HashMap<String, String>) -> Result<(), String> {
     let library = lock(&state.library).clone();
+    let session = library.tunnels.iter().find(|t| t.id == tunnel_id).map(|t| t.session_id.clone()).ok_or("unknown tunnel")?;
+    let secrets = with_bitwarden(&state, &library, &session, secrets).await?;
     state.manager.start_tunnel(library, &tunnel_id, secrets).map_err(err)
 }
 
@@ -388,7 +436,7 @@ async fn key_generate(state: State<'_, AppState>, kind: String, comment: String,
 /// session's "Key file" field.
 #[tauri::command]
 async fn key_file_pick(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let grants = state.grants.clone();
+    let grants = state.key_grants.clone();
     blocking(move || {
         let start = app.path().home_dir().map(|h| h.join(".ssh")).ok();
         let mut d = app.dialog().file().set_title("Choose a private key (OpenSSH, PEM or PuTTY .ppk)");
@@ -407,7 +455,7 @@ async fn key_file_pick(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
 #[tauri::command]
 fn key_load(state: State<AppState>, path: String, passphrase: Option<String>) -> Result<KeyView, String> {
     let p = PathBuf::from(&path);
-    if !state.grants.allows(&p) {
+    if !state.key_grants.allows(&p) {
         return Err("pick the key file first".into());
     }
     // Re-exported with the same passphrase, so "Save as OpenSSH" keeps it protected.
@@ -419,7 +467,7 @@ fn key_load(state: State<AppState>, path: String, passphrase: Option<String>) ->
 #[tauri::command]
 async fn key_save(app: AppHandle, state: State<'_, AppState>, key_id: String, default_name: String) -> Result<Option<String>, String> {
     let info = lock(&state.keys).get(&key_id).cloned().ok_or("that key is no longer available — generate or open it again")?;
-    let grants = state.grants.clone();
+    let grants = state.key_grants.clone();
     blocking(move || {
         let start = app.path().home_dir().map(|h| h.join(".ssh")).ok();
         let name: String = Path::new(&default_name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "id_ed25519".into());
@@ -453,9 +501,12 @@ fn key_defaults() -> String {
     format!("{user}@{}", host.to_lowercase())
 }
 
+/// Whether a saved session's key file is passphrase-protected (looked up by session, so the UI
+/// can't use this to probe arbitrary files).
 #[tauri::command]
-fn key_needs_passphrase(path: String) -> bool {
-    keys::needs_passphrase(Path::new(&path))
+fn key_needs_passphrase(state: State<AppState>, session_id: String) -> bool {
+    let path = lock(&state.library).find(&session_id).and_then(|c| c.key_path.clone());
+    path.is_none_or(|p| keys::needs_passphrase(Path::new(&p)))
 }
 
 // ------------------------------------------------------------- bitwarden
@@ -481,12 +532,6 @@ fn bw_lock(state: State<AppState>) {
 async fn bw_search(state: State<'_, AppState>, query: String) -> Result<Vec<BwItem>, String> {
     let bw = state.bitwarden.clone();
     blocking(move || bw.search(&query).map_err(err)).await
-}
-
-#[tauri::command]
-async fn bw_password(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
-    let bw = state.bitwarden.clone();
-    blocking(move || bw.password(&item_id).map_err(err)).await
 }
 
 // --------------------------------------------------- import / export / backup
@@ -515,6 +560,10 @@ async fn library_export(app: AppHandle, library: Library, default_name: String) 
 struct ImportedLibrary {
     library: Library,
     warnings: Vec<String>,
+    /// Startup commands and Bitwarden links in the file; the UI drops them unless the person says
+    /// the file is their own.
+    startup_commands: usize,
+    bitwarden_links: usize,
 }
 
 #[tauri::command]
@@ -522,7 +571,8 @@ async fn library_import_pick(app: AppHandle) -> Result<Option<ImportedLibrary>, 
     blocking(move || {
         let Some(path) = open_dialog(&app, "Import HubTerm sessions", Some(("HubTerm sessions", &["json"]))) else { return Ok(None) };
         let (library, warnings) = Library::read_export(&path).map_err(err)?;
-        Ok(Some(ImportedLibrary { library, warnings }))
+        let (startup_commands, bitwarden_links) = library.personal_counts();
+        Ok(Some(ImportedLibrary { library, warnings, startup_commands, bitwarden_links }))
     })
     .await
 }
@@ -665,6 +715,8 @@ struct RestorePreview {
     tunnels: usize,
     known_hosts: usize,
     has_settings: bool,
+    startup_commands: usize,
+    bitwarden_links: usize,
 }
 
 #[tauri::command]
@@ -696,6 +748,8 @@ async fn backup_restore_pick(app: AppHandle) -> Result<Option<RestorePreview>, S
         tunnels: bundle.library.tunnels.len(),
         known_hosts: bundle.known_hosts.len(),
         has_settings: bundle.settings.as_object().is_some_and(|o| !o.is_empty()),
+        startup_commands: bundle.library.personal_counts().0,
+        bitwarden_links: bundle.library.personal_counts().1,
     };
     lock(&app.state::<AppState>().restores).insert(token, bundle);
     Ok(Some(preview))
@@ -703,21 +757,37 @@ async fn backup_restore_pick(app: AppHandle) -> Result<Option<RestorePreview>, S
 
 /// Restores the chosen parts. The current sessions are backed up first (⋯ → Restore backup).
 #[tauri::command]
-fn backup_restore_apply(state: State<AppState>, token: String, sessions: bool, settings: bool, known_hosts: bool) -> Result<Vec<String>, String> {
+fn backup_restore_apply(state: State<AppState>, token: String, sessions: bool, settings: bool, known_hosts: bool, keep_personal: bool) -> Result<Vec<String>, String> {
     let Some(mut bundle) = lock(&state.restores).remove(&token) else { return Err("open the backup file again".into()) };
     let mut warnings = vec![];
     if sessions {
         warnings.extend(bundle.library.sanitize_imported());
+        if !keep_personal {
+            bundle.library.strip_personal();
+        }
         bundle.library.save_with_backup_opts(&state.library_path, true).map_err(err)?;
         *lock(&state.library) = bundle.library;
     }
     if settings && bundle.settings.is_object() {
+        if !keep_personal {
+            // A badly written regular expression can freeze the terminal on every line of output.
+            if let Some(rules) = bundle.settings.get_mut("highlightRules").and_then(|v| v.as_array_mut()) {
+                rules.retain(|r| r.get("regex") != Some(&serde_json::Value::Bool(true)));
+            }
+        }
         write_settings(&state.settings_path, &bundle.settings)?;
     }
     if known_hosts {
+        // Only servers not trusted yet are added. A backup can't replace a key you already trust:
+        // a backup folder on a share could have been edited by someone else.
         let kh = state.manager.known_hosts();
+        let current: HashMap<(String, u16), String> = kh.list().into_iter().map(|h| ((h.host, h.port), h.fingerprint)).collect();
         for h in &bundle.known_hosts {
-            kh.remember(&h.host, h.port, &h.fingerprint);
+            match current.get(&(h.host.clone(), h.port)) {
+                None => kh.remember(&h.host, h.port, &h.fingerprint),
+                Some(fp) if fp != &h.fingerprint => warnings.push(format!("{}:{} — the backup has a different key than the one you trust now; kept yours", h.host, h.port)),
+                Some(_) => {}
+            }
         }
     }
     Ok(warnings)
@@ -794,6 +864,7 @@ pub fn run() {
                 manager,
                 bitwarden: Arc::new(Bitwarden::default()),
                 grants: Arc::new(Grants::load(Some(dir.join("grants.json")))),
+                key_grants: Arc::new(Grants::load(None)),
                 keys: Mutex::new(HashMap::new()),
                 library_path,
                 library: Mutex::new(library),
@@ -801,6 +872,7 @@ pub fn run() {
                 backup_path: dir.join("backup.json"),
                 restores: Mutex::new(HashMap::new()),
             });
+            rdp_launch::cleanup_leftovers(&dir.join("rdp"));
             // Scheduled backups: check once a minute (also catches up after the PC was off).
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -870,7 +942,6 @@ pub fn run() {
             bw_unlock,
             bw_lock,
             bw_search,
-            bw_password,
             backups_list,
             backup_load,
             library_export,

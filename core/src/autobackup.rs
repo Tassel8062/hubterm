@@ -108,33 +108,47 @@ pub fn stamp(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}_{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
-/// Writes a backup into `folder` and deletes the oldest HubTerm backups beyond `keep`.
+/// This PC's name, made safe for a file name, so several PCs can share one backup folder.
+pub fn machine_tag() -> String {
+    let raw = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "pc".into());
+    let t: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect();
+    if t.is_empty() { "pc".into() } else { t.to_uppercase() }
+}
+
+/// Writes a backup into `folder` and deletes this PC's oldest HubTerm backups beyond `keep`
+/// (backups from other PCs in the same folder are left alone).
 pub fn write(folder: &Path, bundle: &Bundle, keep: u32) -> Result<PathBuf> {
+    write_as(folder, bundle, keep, &machine_tag())
+}
+
+pub fn write_as(folder: &Path, bundle: &Bundle, keep: u32, machine: &str) -> Result<PathBuf> {
     if !folder.is_dir() {
         bail!("the backup folder {} isn't available", folder.display());
     }
-    let mut path = folder.join(format!("{PREFIX}{}Z.json", stamp(bundle.created)));
+    let mine = format!("{PREFIX}{machine}-");
+    let mut path = folder.join(format!("{mine}{}Z.json", stamp(bundle.created)));
     let mut n = 2;
     while path.exists() {
-        path = folder.join(format!("{PREFIX}{}Z-{n}.json", stamp(bundle.created)));
+        path = folder.join(format!("{mine}{}Z-{n:03}.json", stamp(bundle.created)));
         n += 1;
     }
     let tmp = path.with_extension("partial");
     std::fs::write(&tmp, serde_json::to_vec_pretty(bundle)?).with_context(|| format!("couldn't write to {}", folder.display()))?;
     std::fs::rename(&tmp, &path)?;
-    prune(folder, keep.max(1) as usize);
+    prune(folder, keep.max(1) as usize, &mine);
     Ok(path)
 }
 
-/// Only files named like HubTerm's own backups are ever deleted.
-fn prune(folder: &Path, keep: usize) {
+/// Only this PC's HubTerm backup files are ever deleted, oldest first.
+fn prune(folder: &Path, keep: usize, mine: &str) {
     let Ok(rd) = std::fs::read_dir(folder) else { return };
     let mut ours: Vec<PathBuf> = rd
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".json")))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(mine) && n.ends_with(".json")))
         .collect();
+    // Names carry a sortable UTC time (and a zero-padded counter for same-second backups).
     ours.sort();
     let extra = ours.len().saturating_sub(keep);
     for p in ours.into_iter().take(extra) {
@@ -196,8 +210,11 @@ mod tests {
         for i in 0..4 {
             let mut b = Bundle::new("0.8.0", lib.clone(), serde_json::json!({"fontSize": 14}), vec![KnownHost { host: "nas".into(), port: 22, fingerprint: "SHA256:x".into() }]);
             b.created = 1_795_901_400 + i * 3600;
-            paths.push(write(&dir, &b, 3).unwrap());
+            paths.push(write_as(&dir, &b, 3, "PC1").unwrap());
         }
+        // Another PC's backups in the same folder are never pruned by this one.
+        let other = write_as(&dir, &Bundle::new("0.8.0", lib.clone(), serde_json::json!({}), vec![]), 1, "PC2").unwrap();
+        assert!(other.file_name().unwrap().to_str().unwrap().starts_with("HubTerm-backup-PC2-"));
         assert!(!paths[0].exists(), "oldest pruned");
         assert!(paths[1].exists() && paths[3].exists());
         assert!(dir.join("my-notes.json").exists(), "other files untouched");

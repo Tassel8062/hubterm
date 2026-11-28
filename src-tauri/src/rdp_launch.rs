@@ -37,13 +37,19 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
         Some(jump) => {
             let jump_cfg = l.library.find(jump).ok_or_else(|| anyhow!("the jump host session was deleted"))?;
             let id = format!("rdp-{}", uuid::Uuid::new_v4());
+            // A loopback address of its own (127.x.y.z) for every window: the saved credential
+            // ("TERMSRV/<address>") can't be picked up by another jumped session, and other
+            // programs can't guess where the tunnel is.
+            let r = uuid::Uuid::new_v4();
+            let b = r.as_bytes();
+            let loopback = format!("127.{}.{}.{}", 1 + b[0] % 254, b[1], 1 + b[2] % 254);
             let mut lib = l.library.clone();
             lib.tunnels.push(TunnelConfig {
                 id: id.clone(),
                 name: format!("Remote Desktop {}", cfg.name),
                 session_id: jump.to_string(),
                 kind: TunnelKind::Local,
-                listen_host: "127.0.0.1".into(),
+                listen_host: loopback.clone(),
                 listen_port: 0,
                 target_host: cfg.host.trim().to_string(),
                 target_port: port,
@@ -70,7 +76,7 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             };
-            ("127.0.0.1".to_string(), local_port, Some(jump_cfg.name.clone()))
+            (loopback, local_port, Some(jump_cfg.name.clone()))
         }
         None => (cfg.host.trim().to_string(), port, None),
     };
@@ -95,8 +101,17 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
     }
 
     let target = rdp::credential_target(&host);
+    let pending = l.rdp_dir.join("pending-credentials.txt");
     let added_credential = match l.password.as_deref().filter(|p| !p.is_empty()) {
-        Some(pw) => cred::add_if_absent(&target, cfg.username.trim(), pw),
+        Some(pw) => {
+            // Noted first, so a crash can't leave it behind (cleaned up at the next start).
+            note_pending(&pending, &target, true);
+            let added = cred::add_if_absent(&target, cfg.username.trim(), pw);
+            if !added {
+                note_pending(&pending, &target, false);
+            }
+            added
+        }
         None => false,
     };
 
@@ -106,6 +121,7 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
             let _ = std::fs::remove_file(&file);
             if added_credential {
                 cred::remove(&target);
+                note_pending(&pending, &target, false);
             }
             cleanup_tunnel(&manager);
             return Err(e);
@@ -116,23 +132,16 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
     std::thread::spawn(move || {
         let mut child = child;
         let _ = child.wait();
-        let closed = Instant::now();
         let _ = std::fs::remove_file(&file);
         if added_credential {
             cred::remove(&target);
+            note_pending(&pending, &target, false);
         }
         if let Some(id) = tunnel_id {
-            // mstsc can hand the session to another process; keep the tunnel while it's in use.
-            loop {
-                std::thread::sleep(Duration::from_secs(3));
-                let st = m.tunnel_statuses().into_iter().find(|s| s.id == id);
-                let Some(st) = st else { break };
-                let idle = st.active == 0 && (st.total > 0 || closed.elapsed() > Duration::from_secs(60));
-                if idle {
-                    m.stop_tunnel(&id);
-                    break;
-                }
-            }
+            // Closed with the Remote Desktop window (after a moment for it to disconnect),
+            // whatever else may still be holding a connection open.
+            std::thread::sleep(Duration::from_secs(5));
+            m.stop_tunnel(&id);
         }
     });
 
@@ -140,6 +149,37 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
         Some(j) => format!("Remote Desktop to {} opened (through {j})", cfg.host.trim()),
         None => format!("Remote Desktop to {} opened", cfg.host.trim()),
     })
+}
+
+/// Adds or removes a credential target in the list of ones HubTerm created.
+fn note_pending(file: &Path, target: &str, add: bool) {
+    let mut list: Vec<String> = std::fs::read_to_string(file).unwrap_or_default().lines().filter(|l| !l.is_empty() && *l != target).map(String::from).collect();
+    if add {
+        list.push(target.to_string());
+    }
+    if list.is_empty() {
+        let _ = std::fs::remove_file(file);
+    } else {
+        let _ = std::fs::write(file, list.join("\n") + "\n");
+    }
+}
+
+/// At start-up: removes credentials and .rdp files a previous run couldn't clean up (crash, power cut).
+pub fn cleanup_leftovers(rdp_dir: &Path) {
+    let pending = rdp_dir.join("pending-credentials.txt");
+    for t in std::fs::read_to_string(&pending).unwrap_or_default().lines() {
+        if t.starts_with("TERMSRV/") {
+            cred::remove(t);
+        }
+    }
+    let _ = std::fs::remove_file(&pending);
+    if let Ok(rd) = std::fs::read_dir(rdp_dir) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "rdp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

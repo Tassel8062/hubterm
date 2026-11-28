@@ -104,12 +104,12 @@ export function pickIcon(current: unknown): Promise<SessionIcon | null | undefin
     body.append(preview, search, grid, colors, actions, el("div", "note", "Icons: Material Design Icons by Pictogrammers (Apache 2.0)."));
 
     const showPreview = () => {
-      preview.innerHTML = "";
+      preview.replaceChildren();
       const shown = chosen && chosen.kind === "mdi" ? { ...chosen, color } : chosen;
       preview.append(renderIcon(shown, "ssh", 40), el("span", "dim", chosen ? (chosen.kind === "mdi" ? chosen.name : "your picture") : "default"));
     };
     const fill = (entries: [string, string][]) => {
-      grid.innerHTML = "";
+      grid.replaceChildren();
       if (!entries.length) grid.appendChild(el("div", "dim", "No icons match."));
       for (const [name, path] of entries) {
         const b = el("button", "icon-cell" + (chosen?.kind === "mdi" && chosen.name === name ? " sel" : ""));
@@ -132,7 +132,7 @@ export function pickIcon(current: unknown): Promise<SessionIcon | null | undefin
       const q = search.value.trim().toLowerCase().replace(/\s+/g, "-");
       if (!q) return suggested();
       const mine = ++seq;
-      grid.innerHTML = "";
+      grid.replaceChildren();
       grid.appendChild(el("div", "dim", "Loading icons…"));
       const all = await loadAll();
       if (mine !== seq) return;
