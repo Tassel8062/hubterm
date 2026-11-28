@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **0.8.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, key tool.
+Current version: **1.0.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, Remote Desktop, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -20,6 +20,7 @@ Current version: **0.8.0** — terminals, SSH session manager, SFTP browser + ed
   terminal open in your browser only after you confirm the address (http/https only); saved keys are locked to your
   Windows user; imported sessions/tunnels are sanitised; limits on folder depth, tunnel connections and file sizes;
   downloaded names that Windows treats specially (CON, NUL, COM1, hidden Unicode) are made safe
+- **Clearer layout** (v1.0): panels and toolbar in a lighter slate, each terminal a framed card, visible divider
 - **Remote Desktop (RDP)** (v0.8): RDP sessions in the session tree, opened in Windows' Remote Desktop app; full screen
   or window, all monitors, clipboard/drive/printer sharing, sound, admin session; optional SSH jump host (a private
   tunnel is made and closed with the window); password typed in Remote Desktop or taken from Bitwarden (handed over via
@@ -60,6 +61,30 @@ Current version: **0.8.0** — terminals, SSH session manager, SFTP browser + ed
   included); start/stop, live connection and traffic counters, automatic reconnect, clear errors for busy ports
 - **SSH keys** (v0.3): generate Ed25519 / RSA / ECDSA with passphrase, open existing OpenSSH/PEM/PuTTY .ppk keys and
   convert them, save with locked-down permissions, install the public key on a server in one click, switch a session to it
+
+## Security model (v1.0)
+
+HubTerm assumes servers, files you import and anything shown in a terminal may be hostile.
+
+- **Server identity** — first connection shows the host key and asks; a changed key shows old vs new. On these prompts
+  Enter cancels and the trust button only works after a short pause, so a stray key press can't accept.
+- **Passwords** — never written to disk. Bitwarden passwords are fetched by the app backend, only for items linked to
+  saved sessions, and never pass through the window. RDP passwords go to Windows Credential Manager for that one
+  connection (a unique entry per window) and are removed when it closes, or at the next start after a crash.
+- **Files** — the window can only use files you picked in a dialog or dropped on it; key files have separate
+  permission and can never be uploaded. Network (UNC) paths are refused for keys and transfers, in every spelling.
+- **Downloads** — get Windows' "from the internet" mark (SmartScreen / Office Protected View apply); names Windows
+  treats specially (CON, NUL, hidden Unicode, desktop.ini, .url/.lnk/.scf) are made harmless; size and count limits.
+- **Imports and restores** — network key paths removed, tunnels limited to this PC (remote tunnels to the server
+  itself), RDP drive sharing off; startup commands and Bitwarden links are dropped unless you tick "this file is my
+  own"; trusted server keys are only ever added, never replaced.
+- **Window content** — strict Content Security Policy with Trusted Types: text from servers, file names and settings
+  can never be turned into page markup. Links open in your browser only after you confirm the address (http/https).
+- **Limits** — folder depth, files per download, tunnel connections (both directions), authorized_keys size.
+- **Build** — GitHub Actions pinned to exact commits, read-only token except for publishing, dependency audit.
+
+Not a boundary: anything that can already run code as you on this PC. Tunnels listen on loopback addresses, which
+other programs on the same PC can reach — SOCKS has no password.
 
 ## Not built yet (buttons are greyed out or absent)
 Dragging files *out* to Explorer (use Download), macros, X11 server, VNC/Telnet/FTP/Mosh,
