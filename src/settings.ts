@@ -157,6 +157,8 @@ export function updateSettings(patch: Partial<Settings>) {
 
 function applyUiTheme() {
   document.documentElement.dataset.theme = current.uiTheme;
+  // Frame and tab colour follow the terminal theme so the card looks like one piece.
+  document.documentElement.style.setProperty("--term-bg", termTheme().background ?? "#0b0e13");
 }
 
 export function termTheme(): ITheme {

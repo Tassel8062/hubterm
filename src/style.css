@@ -305,3 +305,41 @@ label.check input { margin: 0; }
 .row label.check input[type="checkbox"] { width: auto; flex: none; }
 .row .checks select { width: 100%; }
 .row .pair input[type="number"] { width: 90px; }
+
+/* ---------------------------------------------------------------- v1.0: clear separation
+   The window chrome (menus, toolbar, side panel, tab strip) is a lighter slate; terminals
+   sit inside it as framed cards, so the two never blend whatever the terminal theme. */
+:root {
+  --chrome: #212936; --chrome-hi: #283140; --menubar: #1a202b;
+  --line: #2f3949; --line-strong: #3b475b; --card-shadow: 0 1px 0 rgba(255,255,255,.03), 0 4px 14px rgba(0,0,0,.35);
+  --panel: var(--chrome); --panel2: #29323f;
+  --well: #141922; --term-bg: #0b0e13;
+}
+:root[data-theme="light"] {
+  --chrome: #eef1f5; --chrome-hi: #e4e8ee; --menubar: #e2e7ee;
+  --line: #cfd6df; --line-strong: #b9c2ce; --card-shadow: 0 1px 3px rgba(15,23,42,.12);
+  --panel: var(--chrome); --panel2: #ffffff; --well: #dde2e9;
+}
+#menubar { background: var(--menubar); border-bottom: 1px solid var(--line); }
+#toolbar { background: var(--chrome); border-bottom: 1px solid var(--line-strong); box-shadow: 0 1px 4px rgba(0,0,0,.25); position: relative; z-index: 3; }
+#sidebar { background: var(--chrome); border-right: 1px solid var(--line-strong); }
+.side-tabs { background: var(--chrome-hi); }
+.side-tab.active { background: var(--chrome); }
+.node:hover { background: var(--chrome-hi); }
+#resizer { width: 6px; margin-left: 0; background: var(--well); position: relative; }
+#resizer::after { content: ""; position: absolute; top: 50%; left: 2px; width: 2px; height: 36px; margin-top: -18px; border-radius: 2px; background: var(--line-strong); }
+#resizer:hover::after, body.resizing #resizer::after { background: var(--accent); }
+#workspace { background: var(--well); }
+#tabs { background: var(--well); border-bottom: 0; padding: 6px 8px 0; gap: 3px; }
+.tab { background: var(--chrome); border: 1px solid var(--line); border-bottom: 0; border-radius: 7px 7px 0 0; padding: 5px 12px; }
+.tab:hover { color: var(--text); background: var(--chrome-hi); }
+.tab.active { background: var(--term-bg); border-color: var(--line-strong); box-shadow: inset 0 2px 0 var(--accent); color: var(--text); }
+#views { margin: 0 8px 8px; }
+.view.active { gap: 6px; }
+.pane { border: 1px solid var(--line-strong); border-radius: 0 8px 8px 8px; overflow: hidden; background: var(--term-bg); box-shadow: var(--card-shadow); }
+.view .pane + .pane, .view .split .pane { border-radius: 8px; }
+.pane.focus { border-color: var(--accent-d); box-shadow: var(--card-shadow), 0 0 0 1px var(--accent-d); }
+.pane-head { background: var(--chrome-hi); border-bottom: 1px solid var(--line); padding: 3px 10px; }
+.term { background: var(--term-bg); padding: 6px 0 0 8px; }
+#empty { background: transparent; }
+:root[data-theme="light"] .pane-head { background: var(--chrome-hi); }
