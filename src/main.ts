@@ -730,6 +730,26 @@ function setTunnelBadge(n: number) {
 
 const INITIAL = { cols: 120, rows: 30 }; // corrected by FitAddon right after the pane is laid out
 
+type LaunchAction = { kind: "session"; id: string } | { kind: "local-shell" } | { kind: "new-session" } | { kind: "quick-connect" } | { kind: "settings" };
+
+async function runLaunchAction(a: LaunchAction) {
+  switch (a.kind) {
+    case "session": {
+      const s = library.sessions.find((x) => x.id === a.id);
+      if (!s) return toast("That session no longer exists", "error");
+      return openSession(s);
+    }
+    case "local-shell":
+      return void openLocal($<HTMLSelectElement>("#shell-select").value || null);
+    case "new-session":
+      return editSession(null);
+    case "quick-connect":
+      return $<HTMLInputElement>("#quick-input").focus();
+    case "settings":
+      return openTool("settings");
+  }
+}
+
 /** Opens a local shell; resolves with its backend id, or null if it couldn't start. */
 async function openLocal(shellId: string | null, tab?: Tab): Promise<string | null> {
   try {
@@ -1502,6 +1522,12 @@ async function boot() {
   });
   shellSelect.value = settings().defaultShell ?? shells[0]?.id ?? "";
   if (!shellSelect.value && shells[0]) shellSelect.value = shells[0].id;
+  // Taskbar right-click menu: a click while HubTerm runs arrives as an event; the action it was
+  // started with is collected once.
+  void listen<LaunchAction>("launch-action", (ev) => void runLaunchAction(ev.payload));
+  invoke<LaunchAction | null>("launch_action_take")
+    .then((a) => a && setTimeout(() => void runLaunchAction(a), 200))
+    .catch(() => {});
   shellSelect.addEventListener("change", () => updateSettings({ defaultShell: shellSelect.value }));
   onSettingsChange((st) => {
     if (st.defaultShell && shells.some((x) => x.id === st.defaultShell)) shellSelect.value = st.defaultShell;

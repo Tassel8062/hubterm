@@ -5,7 +5,7 @@ use hubterm_core::grants::{is_network_path, Grants};
 use hubterm_core::keys::{self, KeyInfo};
 use hubterm_core::mobaxterm::{self, MobaImport};
 use hubterm_core::store::BackupInfo;
-use hubterm_core::{HostKeyPrompt, KnownHost, KnownHosts, Library, Manager, RemoteEntry, ShellInfo, Sink, TransferEvent, TunnelStatus};
+use hubterm_core::{HostKeyPrompt, KnownHost, KnownHosts, Library, Manager, RemoteEntry, SessionKind, ShellInfo, Sink, TransferEvent, TunnelStatus};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter, Manager as _, State};
 use tauri_plugin_dialog::DialogExt;
 
+mod jumplist;
 mod rdp_launch;
 
 // Security model: the web UI can't name local paths for the backend to read or write. Files are
@@ -81,6 +82,48 @@ struct AppState {
     backup: Mutex<BackupConfig>,
     /// Backup files opened for restoring, waiting for the person to confirm.
     restores: Mutex<HashMap<String, Bundle>>,
+    /// Sessions opened lately, newest first (for the taskbar menu).
+    recent_path: PathBuf,
+    recent: Mutex<Vec<String>>,
+    /// A taskbar-menu action HubTerm was started with, until the window picks it up.
+    launch: Mutex<Option<jumplist::LaunchAction>>,
+}
+
+// ------------------------------------------------------------- taskbar menu
+
+const MAX_RECENT: usize = 8;
+
+/// Rebuilds the taskbar right-click menu from the recent list and the current session names.
+fn refresh_jumplist(state: &AppState) {
+    let lib = lock(&state.library).clone();
+    let recent = lock(&state.recent)
+        .iter()
+        .filter_map(|id| lib.find(id))
+        .map(|c| jumplist::RecentSession {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            detail: if c.kind == SessionKind::Rdp { format!("Remote Desktop · {}", c.host) } else if c.username.is_empty() { c.host.clone() } else { format!("{}@{}", c.username, c.host) },
+            rdp: c.kind == SessionKind::Rdp,
+        })
+        .collect();
+    jumplist::update(recent);
+}
+
+fn touch_recent(state: &AppState, id: &str) {
+    {
+        let mut r = lock(&state.recent);
+        r.retain(|x| x != id);
+        r.insert(0, id.to_string());
+        r.truncate(MAX_RECENT * 2);
+        let _ = std::fs::write(&state.recent_path, serde_json::to_vec(&*r).unwrap_or_default());
+    }
+    refresh_jumplist(state);
+}
+
+/// The action HubTerm was started with from the taskbar menu, once.
+#[tauri::command]
+fn launch_action_take(state: State<AppState>) -> Option<jumplist::LaunchAction> {
+    lock(&state.launch).take()
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -120,6 +163,7 @@ fn library_get(state: State<AppState>) -> Library {
 fn library_save(state: State<AppState>, library: Library, force_backup: Option<bool>) -> Result<(), String> {
     library.save_with_backup_opts(&state.library_path, force_backup.unwrap_or(false)).map_err(err)?;
     *lock(&state.library) = library;
+    refresh_jumplist(&state); // names may have changed or sessions been deleted
     Ok(())
 }
 
@@ -174,7 +218,9 @@ async fn with_bitwarden(state: &AppState, library: &Library, start: &str, mut se
 async fn open_ssh(state: State<'_, AppState>, session_id: String, secrets: HashMap<String, String>, cols: u16, rows: u16) -> Result<String, String> {
     let library = lock(&state.library).clone();
     let secrets = with_bitwarden(&state, &library, &session_id, secrets).await?;
-    state.manager.open_ssh(library, &session_id, secrets, cols, rows).map_err(err)
+    let id = state.manager.open_ssh(library, &session_id, secrets, cols, rows).map_err(err)?;
+    touch_recent(&state, &session_id);
+    Ok(id)
 }
 
 /// Opens a Remote Desktop session in Windows' own client. A Bitwarden password is handed over
@@ -185,7 +231,9 @@ async fn rdp_open(state: State<'_, AppState>, session_id: String, secrets: HashM
     let mut secrets = with_bitwarden(&state, &library, &session_id, secrets).await?;
     let password = secrets.remove(&session_id);
     let rdp_dir = state.settings_path.parent().map(|d| d.join("rdp")).ok_or("no config folder")?;
-    rdp_launch::open(state.manager.clone(), rdp_launch::Launch { library, session_id, secrets, password, rdp_dir }).await.map_err(err)
+    let msg = rdp_launch::open(state.manager.clone(), rdp_launch::Launch { library, session_id: session_id.clone(), secrets, password, rdp_dir }).await.map_err(err)?;
+    touch_recent(&state, &session_id);
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -851,6 +899,18 @@ async fn save_text_file(app: AppHandle, default_name: String, contents: String) 
 
 pub fn run() {
     tauri::Builder::default()
+        // One HubTerm at a time: starting it again (e.g. from the taskbar menu) hands the
+        // request to the running window instead.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            if let Some(action) = jumplist::parse_args(argv) {
+                let _ = app.emit("launch-action", action);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
@@ -871,7 +931,11 @@ pub fn run() {
                 backup: Mutex::new(BackupConfig::load(&dir.join("backup.json"))),
                 backup_path: dir.join("backup.json"),
                 restores: Mutex::new(HashMap::new()),
+                recent: Mutex::new(std::fs::read(dir.join("recent.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()),
+                recent_path: dir.join("recent.json"),
+                launch: Mutex::new(jumplist::parse_args(std::env::args().skip(1))),
             });
+            refresh_jumplist(&app.state::<AppState>());
             rdp_launch::cleanup_leftovers(&dir.join("rdp"));
             // Scheduled backups: check once a minute (also catches up after the PC was off).
             let handle = app.handle().clone();
@@ -905,6 +969,7 @@ pub fn run() {
             term_close,
             host_key_answer,
             clipboard_write,
+            launch_action_take,
             backup_config_get,
             backup_config_set,
             backup_folder_pick,
