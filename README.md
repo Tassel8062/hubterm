@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **1.0.1** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, Remote Desktop, key tool.
+Current version: **1.1.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, Remote Desktop, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)
@@ -20,6 +20,9 @@ Current version: **1.0.1** — terminals, SSH session manager, SFTP browser + ed
   terminal open in your browser only after you confirm the address (http/https only); saved keys are locked to your
   Windows user; imported sessions/tunnels are sanitised; limits on folder depth, tunnel connections and file sizes;
   downloaded names that Windows treats specially (CON, NUL, COM1, hidden Unicode) are made safe
+- **Taskbar menu** (v1.1): right-click HubTerm on the taskbar for your recent sessions (click to connect) and quick
+  tasks — new local shell, new session, quick connect, settings. HubTerm now runs as a single window: starting it
+  again brings the open one forward
 - **Clearer layout** (v1.0): panels and toolbar in a lighter slate, each terminal a framed card, visible divider
 - **Remote Desktop (RDP)** (v0.8): RDP sessions in the session tree, opened in Windows' Remote Desktop app; full screen
   or window, all monitors, clipboard/drive/printer sharing, sound, admin session; optional SSH jump host (a private
