@@ -403,7 +403,7 @@ export class SettingsView {
       hostsBox.replaceChildren();
       let hosts: { host: string; port: number; fingerprint: string }[] = [];
       try {
-        hosts = await invoke("known_hosts_list");
+        hosts = (await invoke<typeof hosts | null>("known_hosts_list")) ?? [];
       } catch {
         /* outside Tauri */
       }
