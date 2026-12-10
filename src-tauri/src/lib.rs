@@ -80,6 +80,8 @@ struct AppState {
     library: Mutex<Library>,
     backup_path: PathBuf,
     backup: Mutex<BackupConfig>,
+    /// Serializes manual and scheduled backup runs so they can't collide on temp files.
+    backup_run: Mutex<()>,
     /// Backup files opened for restoring, waiting for the person to confirm.
     restores: Mutex<HashMap<String, Bundle>>,
     /// Sessions opened lately, newest first (for the taskbar menu).
@@ -115,6 +117,9 @@ fn touch_recent(state: &AppState, id: &str) {
         r.retain(|x| x != id);
         r.insert(0, id.to_string());
         r.truncate(MAX_RECENT * 2);
+        if let Some(d) = state.recent_path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         let _ = std::fs::write(&state.recent_path, serde_json::to_vec(&*r).unwrap_or_default());
     }
     refresh_jumplist(state);
@@ -161,6 +166,9 @@ fn library_get(state: State<AppState>) -> Library {
 
 #[tauri::command]
 fn library_save(state: State<AppState>, library: Library, force_backup: Option<bool>) -> Result<(), String> {
+    if let Some(bad) = library.sessions.iter().find(|s| s.key_path.as_deref().is_some_and(is_network_path)) {
+        return Err(format!("{}: key files on network shares aren't allowed — copy the key to this PC", bad.name));
+    }
     library.save_with_backup_opts(&state.library_path, force_backup.unwrap_or(false)).map_err(err)?;
     *lock(&state.library) = library;
     refresh_jumplist(&state); // names may have changed or sessions been deleted
@@ -182,9 +190,13 @@ fn open_local(state: State<AppState>, shell_id: Option<String>, cols: u16, rows:
 /// never pass through the UI, and only items linked from saved sessions can be read.
 async fn with_bitwarden(state: &AppState, library: &Library, start: &str, mut secrets: HashMap<String, String>) -> Result<HashMap<String, String>, String> {
     let mut wanted = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut cur = Some(start.to_string());
     for _ in 0..8 {
         let Some(id) = cur.take() else { break };
+        if !seen.insert(id.clone()) {
+            break;
+        }
         let Some(cfg) = library.find(&id) else { break };
         let linked = cfg.secret_source.as_deref() == Some("bitwarden") && cfg.auth != hubterm_core::AuthMethod::Agent;
         if let Some(item) = cfg.bitwarden_item.clone().filter(|i| linked && !i.is_empty()) {
@@ -404,18 +416,22 @@ fn cancel_transfer(state: State<AppState>, transfer_id: String) {
 /// folder the person picked.
 #[tauri::command]
 fn reveal_path(app: AppHandle, state: State<AppState>, path: String) -> Result<(), String> {
-    if is_network_path(&path) || path.contains('"') {
+    if is_network_path(&path) || path.contains('"') || path.chars().any(|c| c.is_control()) || path.ends_with('\\') {
         return Err("can't show that file".into());
     }
     let p = PathBuf::from(&path);
     let in_downloads = app.path().download_dir().ok().and_then(|d| std::fs::canonicalize(d).ok()).zip(std::fs::canonicalize(&p).ok()).is_some_and(|(d, f)| f.starts_with(d));
-    if !p.exists() || !(in_downloads || state.grants.allows(&p)) || is_network_path(&path) || path.contains('"') {
+    if !p.exists() || !(in_downloads || state.grants.allows(&p)) {
         return Err("can't show that file".into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let explorer = format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|r| Path::new(r).is_absolute())
+            .unwrap_or_else(|| r"C:\Windows".into());
+        let explorer = format!(r"{root}\explorer.exe");
         // One quoted argument, so commas or spaces in the name can't be read as extra options.
         std::process::Command::new(explorer).raw_arg(format!("/select,\"{path}\"")).spawn().map_err(err)?;
     }
@@ -469,7 +485,10 @@ fn remember_key(state: &AppState, info: KeyInfo) -> KeyView {
         comment: info.comment.clone(),
         encrypted: info.encrypted,
     };
-    lock(&state.keys).insert(id, info);
+    let mut keys = lock(&state.keys);
+    // Only the active key in the Keys tab needs to stay in memory.
+    keys.clear();
+    keys.insert(id, info);
     view
 }
 
@@ -501,13 +520,13 @@ async fn key_file_pick(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
 }
 
 #[tauri::command]
-fn key_load(state: State<AppState>, path: String, passphrase: Option<String>) -> Result<KeyView, String> {
+async fn key_load(state: State<'_, AppState>, path: String, passphrase: Option<String>) -> Result<KeyView, String> {
     let p = PathBuf::from(&path);
     if !state.key_grants.allows(&p) {
         return Err("pick the key file first".into());
     }
     // Re-exported with the same passphrase, so "Save as OpenSSH" keeps it protected.
-    let info = keys::load(&p, passphrase.as_deref(), passphrase.as_deref()).map_err(err)?;
+    let info = blocking(move || keys::load(&p, passphrase.as_deref(), passphrase.as_deref()).map_err(err)).await?;
     Ok(remember_key(&state, info))
 }
 
@@ -552,9 +571,9 @@ fn key_defaults() -> String {
 /// Whether a saved session's key file is passphrase-protected (looked up by session, so the UI
 /// can't use this to probe arbitrary files).
 #[tauri::command]
-fn key_needs_passphrase(state: State<AppState>, session_id: String) -> bool {
+async fn key_needs_passphrase(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
     let path = lock(&state.library).find(&session_id).and_then(|c| c.key_path.clone());
-    path.is_none_or(|p| keys::needs_passphrase(Path::new(&p)))
+    blocking(move || Ok(path.is_none_or(|p| keys::needs_passphrase(Path::new(&p))))).await
 }
 
 // ------------------------------------------------------------- bitwarden
@@ -585,8 +604,9 @@ async fn bw_search(state: State<'_, AppState>, query: String) -> Result<Vec<BwIt
 // --------------------------------------------------- import / export / backup
 
 #[tauri::command]
-fn backups_list(state: State<AppState>) -> Vec<BackupInfo> {
-    Library::list_backups(&state.library_path)
+async fn backups_list(state: State<'_, AppState>) -> Result<Vec<BackupInfo>, String> {
+    let path = state.library_path.clone();
+    blocking(move || Ok(Library::list_backups(&path))).await
 }
 
 #[tauri::command]
@@ -647,10 +667,10 @@ async fn moba_parse(app: AppHandle, choice: Option<String>, root: String) -> Res
                 None => return Ok(None),
             },
         };
-        let bytes = std::fs::read(&path).map_err(err)?;
-        if bytes.len() > 20 * 1024 * 1024 {
+        if std::fs::metadata(&path).map_err(err)?.len() > 20 * 1024 * 1024 {
             return Err("that file is too large to be a MobaXterm settings file".into());
         }
+        let bytes = std::fs::read(&path).map_err(err)?;
         let parsed = mobaxterm::parse(&mobaxterm::decode(&bytes), root.trim());
         if parsed.sessions.is_empty() && parsed.skipped.is_empty() {
             return Err("no MobaXterm sessions found in that file".into());
@@ -678,13 +698,18 @@ fn write_settings(path: &Path, settings: &serde_json::Value) -> Result<(), Strin
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(e));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- backups
 
 /// Writes a backup now and records the outcome; tells the UI either way.
 fn run_backup(app: &AppHandle, state: &AppState) -> Result<String, String> {
+    let _run_guard = lock(&state.backup_run);
     let (folder, keep) = {
         let c = lock(&state.backup);
         (c.folder.clone(), c.keep)
@@ -799,7 +824,9 @@ async fn backup_restore_pick(app: AppHandle) -> Result<Option<RestorePreview>, S
         startup_commands: bundle.library.personal_counts().0,
         bitwarden_links: bundle.library.personal_counts().1,
     };
-    lock(&app.state::<AppState>().restores).insert(token, bundle);
+    let mut restores = lock(&app.state::<AppState>().restores);
+    restores.clear();
+    restores.insert(token, bundle);
     Ok(Some(preview))
 }
 
@@ -815,6 +842,7 @@ fn backup_restore_apply(state: State<AppState>, token: String, sessions: bool, s
         }
         bundle.library.save_with_backup_opts(&state.library_path, true).map_err(err)?;
         *lock(&state.library) = bundle.library;
+        refresh_jumplist(&state);
     }
     if settings && bundle.settings.is_object() {
         if !keep_personal {
@@ -828,15 +856,7 @@ fn backup_restore_apply(state: State<AppState>, token: String, sessions: bool, s
     if known_hosts {
         // Only servers not trusted yet are added. A backup can't replace a key you already trust:
         // a backup folder on a share could have been edited by someone else.
-        let kh = state.manager.known_hosts();
-        let current: HashMap<(String, u16), String> = kh.list().into_iter().map(|h| ((h.host, h.port), h.fingerprint)).collect();
-        for h in &bundle.known_hosts {
-            match current.get(&(h.host.clone(), h.port)) {
-                None => kh.remember(&h.host, h.port, &h.fingerprint),
-                Some(fp) if fp != &h.fingerprint => warnings.push(format!("{}:{} — the backup has a different key than the one you trust now; kept yours", h.host, h.port)),
-                Some(_) => {}
-            }
-        }
+        warnings.extend(state.manager.known_hosts().remember_missing(&bundle.known_hosts));
     }
     Ok(warnings)
 }
@@ -847,16 +867,7 @@ fn settings_get_inner(state: &AppState) -> serde_json::Value {
 
 #[tauri::command]
 fn settings_save(state: State<AppState>, settings: serde_json::Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&settings).map_err(err)?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("settings too large".into());
-    }
-    if let Some(dir) = state.settings_path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
-    }
-    let tmp = state.settings_path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(err)?;
-    std::fs::rename(&tmp, &state.settings_path).map_err(err)
+    write_settings(&state.settings_path, &settings)
 }
 
 /// Picks a picture for a session icon (the UI shrinks it to a small PNG before storing it).
@@ -930,6 +941,7 @@ pub fn run() {
                 library: Mutex::new(library),
                 backup: Mutex::new(BackupConfig::load(&dir.join("backup.json"))),
                 backup_path: dir.join("backup.json"),
+                backup_run: Mutex::new(()),
                 restores: Mutex::new(HashMap::new()),
                 recent: Mutex::new(std::fs::read(dir.join("recent.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()),
                 recent_path: dir.join("recent.json"),

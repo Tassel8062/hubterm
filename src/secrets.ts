@@ -1,4 +1,4 @@
-import { settings } from "./settings";
+import { onSettingsChange, settings } from "./settings";
 // Getting passwords / key passphrases for a connection: cache (memory only), Bitwarden, or ask.
 import { invoke } from "@tauri-apps/api/core";
 import { el, errText, field, inp, modal, toast } from "./ui";
@@ -55,6 +55,12 @@ function cachedSecret(id: string): string | undefined {
 export function forgetSecrets(ids: string[]) {
   for (const id of ids) cache.delete(id);
 }
+export function clearSecrets() {
+  cache.clear();
+}
+onSettingsChange((s) => {
+  if (s.rememberSecrets === "never") cache.clear();
+});
 
 // ------------------------------------------------------------------ Bitwarden
 
@@ -184,7 +190,7 @@ export async function pickBitwardenItem(initialQuery: string): Promise<{ id: str
           });
           row.addEventListener("dblclick", () => {
             chosen = it;
-            (document.querySelector(".modal .primary") as HTMLButtonElement | null)?.click();
+            body.closest(".modal")?.querySelector<HTMLButtonElement>(".primary")?.click();
           });
           list.appendChild(row);
         }

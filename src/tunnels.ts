@@ -70,7 +70,7 @@ export class TunnelsView {
     this.root.append(head, this.list);
     void invoke<TunnelStatus[]>("tunnel_statuses")
       .then((all) => {
-        for (const s of all) this.statuses.set(s.id, s);
+        for (const s of all) if (!s.id.startsWith("rdp-")) this.statuses.set(s.id, s);
         this.render();
       })
       .catch(() => {});
@@ -78,6 +78,7 @@ export class TunnelsView {
   }
 
   onStatus(st: TunnelStatus) {
+    if (st.id.startsWith("rdp-")) return;
     if (st.state === "stopped") this.statuses.delete(st.id);
     else this.statuses.set(st.id, st);
     this.deps.onRunningCountChange([...this.statuses.values()].filter((s) => s.state === "running" || s.state === "reconnecting").length);
@@ -137,8 +138,8 @@ export class TunnelsView {
         copy.title = "Copy the local address to paste into a browser or app";
         copy.addEventListener("click", () => {
           const addr = st?.listen ?? `${t.listen_host || "127.0.0.1"}:${t.listen_port}`;
-          void copyText(t.kind === "local" ? addr.replace(/^127\.0\.0\.1/, "localhost") : addr);
-          toast("Copied " + addr);
+          const text = t.kind === "local" ? addr.replace(/^127\.0\.0\.1/, "localhost") : addr;
+          void copyText(text).then((ok) => ok && toast("Copied " + text));
         });
         actions.appendChild(copy);
       }
@@ -176,7 +177,8 @@ export class TunnelsView {
   private async remove(t: TunnelConfig) {
     if (!(await askConfirm("Delete tunnel", `Delete tunnel “${t.name}”?`, "Delete"))) return;
     const all = this.deps.tunnels();
-    all.splice(all.indexOf(t), 1);
+    const idx = all.findIndex((x) => x.id === t.id);
+    if (idx >= 0) all.splice(idx, 1);
     this.statuses.delete(t.id);
     await this.deps.save();
     this.render();

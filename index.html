@@ -35,11 +35,14 @@
           </div>
           <div id="tree-wrap">
             <div class="side-head">
-              <span>Saved sessions</span>
-              <span>
+              <span class="side-title">Saved sessions <span id="tree-count" class="count-pill"></span></span>
+              <span class="side-actions">
                 <button id="btn-folder" class="icon" title="New folder">＋📁</button>
                 <button id="btn-libmenu" class="icon" title="Import, export and backups">⋯</button>
               </span>
+            </div>
+            <div class="tree-filter-wrap">
+              <input id="tree-filter" type="search" placeholder="Filter sessions…" spellcheck="false" autocomplete="off" />
             </div>
             <div id="tree"></div>
           </div>
@@ -50,12 +53,48 @@
           <div id="tabs"></div>
           <div id="views"></div>
           <div id="empty">
-            <h2>No open sessions</h2>
-            <p>Double-click a saved session, type in Quick connect, or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> for a local shell.</p>
-            <p class="hint">After an SSH login, the SFTP tab on the left shows the server's files. Drag files from Windows onto it to upload; double-click a file to edit it.</p>
+            <div class="welcome-card">
+              <div class="welcome-mark">⌘</div>
+              <h2>HubTerm</h2>
+              <p class="welcome-sub">Local shells, SSH, SFTP, port tunnels and Remote Desktop in one workspace.</p>
+              <div class="welcome-actions">
+                <button id="welcome-local" class="welcome-btn primary-card">
+                  <span class="wb-ic">▸</span>
+                  <span class="wb-text"><b>New local shell</b><span>PowerShell, WSL, Git Bash or cmd</span></span>
+                  <kbd>Ctrl+Shift+T</kbd>
+                </button>
+                <button id="welcome-new" class="welcome-btn">
+                  <span class="wb-ic">＋</span>
+                  <span class="wb-text"><b>New saved session</b><span>SSH, Remote Desktop or local</span></span>
+                  <kbd>Ctrl+Shift+N</kbd>
+                </button>
+                <button id="welcome-quick" class="welcome-btn">
+                  <span class="wb-ic">⚡</span>
+                  <span class="wb-text"><b>Quick connect</b><span>Jump straight to user@host</span></span>
+                  <kbd>Ctrl+Shift+Q</kbd>
+                </button>
+                <button id="welcome-moba" class="welcome-btn">
+                  <span class="wb-ic">⇩</span>
+                  <span class="wb-text"><b>Import from MobaXterm</b><span>Bring folders, keys and jump hosts</span></span>
+                </button>
+              </div>
+              <p class="hint">After an SSH login, the SFTP tab on the left opens automatically — drag files from Windows onto it to upload, or double-click any text file to edit.</p>
+            </div>
           </div>
         </section>
       </div>
+      <footer id="statusbar">
+        <div class="sb-left">
+          <span id="sb-conn" class="sb-item"><span class="sb-dot"></span><span id="sb-conn-text">Ready</span></span>
+          <span id="sb-dims" class="sb-item sb-dim"></span>
+        </div>
+        <div class="sb-right">
+          <button id="sb-multi" class="sb-pill" title="Toggle Multi-exec" style="display: none">⚡ Multi-exec</button>
+          <button id="sb-tunnels" class="sb-pill" title="Open SSH tunnels" style="display: none"></button>
+          <button id="sb-hl" class="sb-pill" title="Toggle output highlighting">Highlight</button>
+          <button id="sb-theme" class="sb-pill" title="Switch dark / light theme"></button>
+        </div>
+      </footer>
     </div>
     <div id="modal-root"></div>
     <script type="module" src="/src/main.ts"></script>

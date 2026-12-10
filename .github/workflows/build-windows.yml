@@ -3,6 +3,7 @@ name: Build Windows exe
 on:
   push:
     branches: [main, dev]
+    tags: ["v*"]
   workflow_dispatch:
 
 # Read-only by default; only the release job may write (to publish the release).
@@ -40,16 +41,24 @@ jobs:
       - name: Check npm dependencies for known vulnerabilities
         if: matrix.arch == 'x64'
         run: npm audit --omit=dev --audit-level=high
+      - name: Type-check and build frontend
+        if: matrix.arch == 'x64'
+        run: npm run build
       - name: Tests (x64 only; ARM64 can't run on this machine)
         if: matrix.arch == 'x64'
-        run: cargo test -p hubterm-core
+        run: cargo test --workspace
       - run: npm run tauri build -- --target ${{ matrix.target }}
       - name: Collect outputs
         shell: pwsh
         run: |
           New-Item -ItemType Directory out | Out-Null
           Copy-Item target\${{ matrix.target }}\release\hubterm.exe out\HubTerm-portable-${{ matrix.arch }}.exe
-          Copy-Item target\${{ matrix.target }}\release\bundle\nsis\*.exe out\
+          if (Test-Path target\${{ matrix.target }}\release\bundle\nsis\*.exe) {
+            Copy-Item target\${{ matrix.target }}\release\bundle\nsis\*.exe out\
+          }
+          if (Test-Path target\${{ matrix.target }}\release\bundle\msi\*.msi) {
+            Copy-Item target\${{ matrix.target }}\release\bundle\msi\*.msi out\
+          }
           Get-ChildItem out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -58,7 +67,7 @@ jobs:
 
   release:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -80,8 +89,8 @@ jobs:
             Built from ${{ github.sha }}.
 
             **Which file?**
-            - Surface / Snapdragon / other Windows-on-ARM PCs: **HubTerm-portable-arm64.exe** (or the `_arm64-setup.exe` installer)
-            - Regular Intel/AMD PCs: **HubTerm-portable-x64.exe** (or the `_x64-setup.exe` installer)
+            - Surface / Snapdragon / other Windows-on-ARM PCs: **HubTerm-portable-arm64.exe**, `_arm64-setup.exe` (NSIS installer), or `_arm64_en-US.msi` (MSI installer)
+            - Regular Intel/AMD PCs: **HubTerm-portable-x64.exe**, `_x64-setup.exe` (NSIS installer), or `_x64_en-US.msi` (MSI installer)
 
             The portable exe runs without installing. Windows may show a SmartScreen warning because the app isn't code-signed yet: click "More info" then "Run anyway".
           make_latest: true

@@ -58,7 +58,7 @@ pub fn validate_host(host: &str) -> Result<()> {
 }
 
 pub fn validate_username(user: &str) -> Result<()> {
-    if user.len() > 256 || user.chars().any(|c| c.is_control()) {
+    if user.len() > 256 || user.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
         bail!("the user name contains characters Remote Desktop can't use");
     }
     Ok(())
@@ -67,7 +67,7 @@ pub fn validate_username(user: &str) -> Result<()> {
 /// Address for "full address:s:" — IPv6 literals need brackets when a port follows.
 pub fn address(host: &str, port: u16) -> String {
     let h = host.trim();
-    let h = if h.contains(':') && !h.starts_with('[') { format!("[{h}]") } else { h.to_string() };
+    let h = if h.matches(':').count() >= 2 && !h.starts_with('[') { format!("[{h}]") } else { h.to_string() };
     if port == DEFAULT_PORT || port == 0 {
         h
     } else {

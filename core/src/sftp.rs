@@ -96,7 +96,20 @@ fn safe_local_name(name: &str) -> Result<String> {
     // leak your Windows login hash). Renamed so they're kept as plain data.
     let lower = cleaned.to_lowercase();
     let trigger = lower == "desktop.ini"
-        || [".scf", ".url", ".lnk", ".library-ms", ".searchconnector-ms"].iter().any(|x| lower.ends_with(x));
+        || [
+            ".scf",
+            ".url",
+            ".lnk",
+            ".library-ms",
+            ".searchconnector-ms",
+            ".search-ms",
+            ".settingcontent-ms",
+            ".website",
+            ".theme",
+            ".themepack",
+        ]
+        .iter()
+        .any(|x| lower.ends_with(x));
     if trigger {
         cleaned.push_str(".txt");
     }
@@ -201,11 +214,16 @@ fn remove_at<'a>(sftp: &'a SftpSession, path: &'a str, depth: u32) -> std::pin::
         }
         let meta = sftp.symlink_metadata(path).await.with_context(|| format!("cannot find {path}"))?;
         if meta.is_dir() {
-            for entry in list(sftp, path).await? {
-                if entry.is_link {
-                    sftp.remove_file(entry.path.as_str()).await?; // remove the link, never follow it
+            for entry in sftp.read_dir(path).await.with_context(|| format!("cannot open {path}"))? {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = join(path, &name);
+                if entry.file_type() == FileType::Symlink {
+                    sftp.remove_file(child.as_str()).await?; // remove the link, never follow it
                 } else {
-                    remove_at(sftp, &entry.path, depth + 1).await?;
+                    remove_at(sftp, &child, depth + 1).await?;
                 }
             }
             sftp.remove_dir(path).await.with_context(|| format!("cannot delete folder {path}"))
@@ -273,12 +291,18 @@ fn remote_size_at<'a>(sftp: &'a SftpSession, path: &'a str, depth: u32) -> std::
     })
 }
 
-fn local_size(path: &Path) -> Result<u64> {
+fn local_size(path: &Path, depth: u32) -> Result<u64> {
+    if depth > MAX_DEPTH {
+        bail!("folders nested too deeply under {}", path.display());
+    }
     let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
     if meta.is_dir() {
-        let mut total = 0;
+        let mut total = 0u64;
         for e in std::fs::read_dir(path)? {
-            total += local_size(&e?.path())?;
+            total = total.saturating_add(local_size(&e?.path(), depth + 1)?);
         }
         Ok(total)
     } else {
@@ -321,9 +345,14 @@ fn download_into<'a>(sftp: &'a SftpSession, remote: &'a str, target: &'a Path, p
         if progress.items > MAX_DOWNLOAD_ITEMS {
             bail!("stopped after {MAX_DOWNLOAD_ITEMS} files and folders — download smaller parts");
         }
-        let meta = sftp.metadata(remote).await.with_context(|| format!("cannot open {remote}"))?;
+        let meta = if depth == 0 {
+            sftp.metadata(remote).await
+        } else {
+            sftp.symlink_metadata(remote).await
+        }
+        .with_context(|| format!("cannot open {remote}"))?;
         if meta.is_dir() {
-            std::fs::create_dir(target).with_context(|| format!("cannot create {}", target.display()))?;
+            tokio::fs::create_dir(target).await.with_context(|| format!("cannot create {}", target.display()))?;
             for e in list(sftp, remote).await? {
                 if e.is_link && e.is_dir {
                     continue;
@@ -375,22 +404,33 @@ pub async fn upload(sftp: &SftpSession, local: &Path, remote_dir: &str, progress
         .to_string_lossy()
         .into_owned();
     let remote = join(remote_dir, &name);
-    progress.ev.total_bytes = local_size(local).unwrap_or(0);
-    upload_into(sftp, local, &remote, progress).await?;
+    let local_owned = local.to_path_buf();
+    progress.ev.total_bytes = tokio::task::spawn_blocking(move || local_size(&local_owned, 0))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    upload_into(sftp, local, &remote, progress, 0).await?;
     Ok(remote)
 }
 
-fn upload_into<'a>(sftp: &'a SftpSession, local: &'a Path, remote: &'a str, progress: &'a mut Progress<'_>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+fn upload_into<'a>(sftp: &'a SftpSession, local: &'a Path, remote: &'a str, progress: &'a mut Progress<'_>, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
-        let meta = std::fs::symlink_metadata(local).with_context(|| format!("cannot read {}", local.display()))?;
+        if depth > MAX_DEPTH {
+            bail!("folders nested too deeply under {}", local.display());
+        }
+        let meta = tokio::fs::symlink_metadata(local).await.with_context(|| format!("cannot read {}", local.display()))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
         if meta.is_dir() {
             if !sftp.try_exists(remote).await.unwrap_or(false) {
                 mkdir(sftp, remote).await?;
             }
-            for e in std::fs::read_dir(local)? {
-                let e = e?;
+            let mut rd = tokio::fs::read_dir(local).await?;
+            while let Some(e) = rd.next_entry().await? {
                 let child = join(remote, &e.file_name().to_string_lossy());
-                upload_into(sftp, &e.path(), &child, progress).await?;
+                upload_into(sftp, &e.path(), &child, progress, depth + 1).await?;
             }
             return Ok(());
         }

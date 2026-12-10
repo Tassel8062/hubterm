@@ -11,7 +11,7 @@ pub mod shells;
 pub mod store;
 pub mod tunnels;
 
-pub use manager::{HostKeyPrompt, Manager, Sink};
+pub use manager::{HostKeyPrompt, Manager, Sink, TunnelGuard};
 pub use sftp::{RemoteEntry, TransferEvent};
 pub use shells::ShellInfo;
 pub use tunnels::{TunnelConfig, TunnelKind, TunnelStatus};

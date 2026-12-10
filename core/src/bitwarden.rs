@@ -62,7 +62,10 @@ pub struct Bitwarden {
 }
 
 fn which(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute() && !crate::grants::is_network_path(&d.to_string_lossy()))
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 fn find() -> Option<Launcher> {
@@ -174,7 +177,8 @@ impl Bitwarden {
     /// Login items matching `query` (name, username or URL).
     pub fn search(&self, query: &str) -> Result<Vec<BwItem>> {
         self.require_unlocked()?;
-        let out = self.run(&["list", "items", "--search", query], &[])?;
+        let search_arg = format!("--search={query}");
+        let out = self.run(&["list", "items", &search_arg], &[])?;
         let raw: Vec<RawItem> = serde_json::from_str(&out).context("unexpected output from bw list")?;
         Ok(raw
             .into_iter()

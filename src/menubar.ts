@@ -29,7 +29,8 @@ export class MenuBar {
     menus.forEach((m, i) => {
       const b = el("button", "menu-top") as HTMLButtonElement;
       const k = m.label.toLowerCase().indexOf(m.key.toLowerCase());
-      b.append(m.label.slice(0, k), el("u", "", m.label[k]), m.label.slice(k + 1));
+      if (k >= 0) b.append(m.label.slice(0, k), el("u", "", m.label[k]), m.label.slice(k + 1));
+      else b.textContent = m.label;
       b.setAttribute("aria-haspopup", "true");
       b.addEventListener("mousedown", (e) => {
         e.preventDefault();
@@ -173,11 +174,11 @@ export class MenuBar {
         break;
       case "ArrowDown":
         stop();
-        this.highlight(items[(pos + 1) % items.length]);
+        if (items.length) this.highlight(items[(pos + 1) % items.length]);
         break;
       case "ArrowUp":
         stop();
-        this.highlight(items[(pos - 1 + items.length) % items.length]);
+        if (items.length) this.highlight(items[(pos - 1 + items.length) % items.length]);
         break;
       case "ArrowRight":
       case "ArrowLeft": {

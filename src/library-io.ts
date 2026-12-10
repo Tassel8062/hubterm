@@ -58,7 +58,7 @@ function merge(lib: Lib, incoming: Session[], folders: string[], tunnels: Tunnel
   const toAdd: Session[] = [];
   let skipped = 0;
   for (const s of incoming) {
-    const existing = lib.sessions.find((x) => x.id === s.id) ?? lib.sessions.find((x) => sameTarget(x, s) && x.kind === "ssh");
+    const existing = lib.sessions.find((x) => x.id === s.id) ?? lib.sessions.find((x) => sameTarget(x, s) && (x.kind === "ssh" || x.kind === "rdp"));
     if (existing) {
       remap.set(s.id, existing.id);
       skipped++;
@@ -136,7 +136,7 @@ function showMobaPreview(deps: LibraryDeps, parsed: MobaImport, ownMoba: boolean
   const regular = parsed.sessions.filter((s) => !gatewayIds.has(s.id) || !s.name.startsWith("Jump "));
   const body = el("div", "import-preview");
   const dupes = regular.filter((s) => lib.sessions.some((x) => sameTarget(x, s)));
-  const summary = el("p", "", `Found ${regular.length} SSH session${regular.length === 1 ? "" : "s"}` + (dupes.length ? `, ${dupes.length} already in HubTerm (will be skipped)` : "") + (gatewayIds.size ? `, plus ${gatewayIds.size} jump host${gatewayIds.size === 1 ? "" : "s"}` : "") + ".");
+  const summary = el("p", "", `Found ${regular.length} session${regular.length === 1 ? "" : "s"}` + (dupes.length ? `, ${dupes.length} already in HubTerm (will be skipped)` : "") + (gatewayIds.size ? `, plus ${gatewayIds.size} jump host${gatewayIds.size === 1 ? "" : "s"}` : "") + ".");
   body.appendChild(summary);
 
   const rootIn = inp("MobaXterm", "text", "leave empty to keep folders at the top level");
@@ -273,7 +273,7 @@ export async function importFile(deps: LibraryDeps) {
         await deps.set({ folders: incoming.folders ?? [], sessions: incoming.sessions, tunnels: incoming.tunnels }, true);
         toast(`Replaced with ${incoming.sessions.length} sessions`);
       } else {
-        const next = structuredClone(current);
+        const next = structuredClone(deps.get());
         const r = merge(next, incoming.sessions, incoming.folders ?? [], incoming.tunnels);
         await deps.set(next, true);
         toast(`Added ${r.added} session${r.added === 1 ? "" : "s"}${r.skipped ? `, ${r.skipped} already existed` : ""}`);

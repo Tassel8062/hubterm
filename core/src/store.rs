@@ -112,6 +112,21 @@ struct ExportFile {
     library: Library,
 }
 
+fn backup_entries(path: &Path) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = std::fs::read_dir(backup_dir(path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let created = file.strip_prefix("sessions-")?.strip_suffix(".json")?.parse().ok()?;
+            Some((created, file))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
 impl Library {
     /// Saves, first keeping a copy of the previous file in `backups/` — always when sessions or
     /// tunnels would be removed, otherwise at most every 30 minutes. Keeps the newest 30.
@@ -124,7 +139,7 @@ impl Library {
         if let Ok(old_text) = std::fs::read_to_string(path) {
             if let Ok(old) = serde_json::from_str::<Library>(&old_text) {
                 let shrinking = self.sessions.len() < old.sessions.len() || self.tunnels.len() < old.tunnels.len();
-                let latest = Self::list_backups(path).first().map(|b| b.created).unwrap_or(0);
+                let latest = backup_entries(path).first().map(|(ts, _)| *ts).unwrap_or(0);
                 let changed = serde_json::to_string(&old).ok() != serde_json::to_string(self).ok();
                 if changed && !old.sessions.is_empty() && (force || shrinking || now().saturating_sub(latest) >= BACKUP_EVERY) {
                     let dir = backup_dir(path);
@@ -134,8 +149,8 @@ impl Library {
                         stamp += 1;
                     }
                     std::fs::write(dir.join(format!("sessions-{stamp}.json")), old_text)?;
-                    for extra in Self::list_backups(path).into_iter().skip(KEEP_BACKUPS) {
-                        let _ = std::fs::remove_file(dir.join(extra.file));
+                    for (_, file) in backup_entries(path).into_iter().skip(KEEP_BACKUPS) {
+                        let _ = std::fs::remove_file(dir.join(file));
                     }
                 }
             }
@@ -161,7 +176,7 @@ impl Library {
     }
 
     pub fn load_backup(path: &Path, file: &str) -> anyhow::Result<Library> {
-        if file.contains(['/', '\\']) || !file.starts_with("sessions-") {
+        if file.contains(['/', '\\']) || file.contains("..") || !file.starts_with("sessions-") || !file.ends_with(".json") {
             anyhow::bail!("invalid backup name");
         }
         Ok(serde_json::from_str(&std::fs::read_to_string(backup_dir(path).join(file))?)?)
@@ -175,6 +190,9 @@ impl Library {
 
     /// Reads a HubTerm export (or a raw sessions.json).
     pub fn read_export(source: &Path) -> anyhow::Result<(Library, Vec<String>)> {
+        if std::fs::metadata(source)?.len() > 32 * 1024 * 1024 {
+            anyhow::bail!("that file is too large to be a HubTerm sessions file");
+        }
         let text = std::fs::read_to_string(source)?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("not a HubTerm sessions file"))?;
         let is_export = value.get("format").and_then(|f| f.as_str()) == Some("hubterm-sessions");
@@ -244,7 +262,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -260,12 +281,27 @@ pub struct KnownHosts {
     map: Mutex<HashMap<String, String>>,
 }
 
+fn host_key(host: &str, port: u16) -> String {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    format!("{h}:{port}")
+}
+
 impl KnownHosts {
     pub fn load(path: PathBuf) -> Self {
-        let map = std::fs::read_to_string(&path)
+        let raw: HashMap<String, String> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let map = raw
+            .into_iter()
+            .map(|(k, v)| {
+                let norm = k
+                    .rsplit_once(':')
+                    .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| host_key(h, port)))
+                    .unwrap_or(k);
+                (norm, v)
+            })
+            .collect();
         KnownHosts { path, map: Mutex::new(map) }
     }
 
@@ -281,7 +317,7 @@ impl KnownHosts {
 
     /// Compares `fingerprint` with the saved one for `host:port` without changing anything.
     pub fn check(&self, host: &str, port: u16, fingerprint: &str) -> HostKeyCheck {
-        match self.lock().get(&format!("{host}:{port}")) {
+        match self.lock().get(&host_key(host, port)) {
             Some(fp) if fp == fingerprint => HostKeyCheck::Known,
             Some(fp) => HostKeyCheck::Changed { expected: fp.clone() },
             None => HostKeyCheck::New,
@@ -291,8 +327,33 @@ impl KnownHosts {
     /// Saves (or replaces) the trusted fingerprint for `host:port`.
     pub fn remember(&self, host: &str, port: u16, fingerprint: &str) {
         let mut map = self.lock();
-        map.insert(format!("{host}:{port}"), fingerprint.to_string());
+        map.insert(host_key(host, port), fingerprint.to_string());
         self.persist(&map);
+    }
+
+    /// Adds multiple trusted fingerprints in a single disk write. Existing entries are left untouched.
+    /// Returns hosts that had a conflicting fingerprint.
+    pub fn remember_missing(&self, entries: &[KnownHost]) -> Vec<String> {
+        let mut map = self.lock();
+        let mut conflicts = Vec::new();
+        let mut changed = false;
+        for h in entries {
+            let key = host_key(&h.host, h.port);
+            match map.get(&key) {
+                None => {
+                    map.insert(key, h.fingerprint.clone());
+                    changed = true;
+                }
+                Some(fp) if fp != &h.fingerprint => {
+                    conflicts.push(format!("{}:{} — the backup has a different key than the one you trust now; kept yours", h.host, h.port));
+                }
+                Some(_) => {}
+            }
+        }
+        if changed {
+            self.persist(&map);
+        }
+        conflicts
     }
 
     /// Checks `fingerprint` for `host:port`; stores it if the host is new (trust on first use).
@@ -306,7 +367,7 @@ impl KnownHosts {
 
     pub fn forget(&self, host: &str, port: u16) {
         let mut map = self.lock();
-        if map.remove(&format!("{host}:{port}")).is_some() {
+        if map.remove(&host_key(host, port)).is_some() {
             self.persist(&map);
         }
     }

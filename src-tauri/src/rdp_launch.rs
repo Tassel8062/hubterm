@@ -2,11 +2,13 @@
 //! jump host, and cleans up (tunnel, .rdp file, temporary credential) when it closes.
 
 use hubterm_core::rdp;
-use hubterm_core::{Library, Manager, SessionKind, TunnelConfig, TunnelKind};
+use hubterm_core::{Library, Manager, SessionKind, TunnelGuard};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static PENDING_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Launch {
     pub library: Library,
@@ -32,73 +34,38 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
     let port = if cfg.port == 0 { rdp::DEFAULT_PORT } else { cfg.port };
 
     // Through an SSH jump host: a private tunnel on a free local port, for this window only.
-    let mut tunnel_id = None;
+    // Dropping `tunnel_guard` automatically tears the tunnel down on any early error or when mstsc exits.
+    let mut tunnel_guard: Option<TunnelGuard> = None;
     let (host, port, via) = match cfg.jump_host_id.as_deref().filter(|j| !j.is_empty()) {
         Some(jump) => {
             let jump_cfg = l.library.find(jump).ok_or_else(|| anyhow!("the jump host session was deleted"))?;
-            let id = format!("rdp-{}", uuid::Uuid::new_v4());
             // A loopback address of its own (127.x.y.z) for every window: the saved credential
             // ("TERMSRV/<address>") can't be picked up by another jumped session, and other
             // programs can't guess where the tunnel is.
             let r = uuid::Uuid::new_v4();
             let b = r.as_bytes();
             let loopback = format!("127.{}.{}.{}", 1 + b[0] % 254, b[1], 1 + b[2] % 254);
-            let mut lib = l.library.clone();
-            lib.tunnels.push(TunnelConfig {
-                id: id.clone(),
-                name: format!("Remote Desktop {}", cfg.name),
-                session_id: jump.to_string(),
-                kind: TunnelKind::Local,
-                listen_host: loopback.clone(),
-                listen_port: 0,
-                target_host: cfg.host.trim().to_string(),
-                target_port: port,
-            });
-            manager.start_tunnel(lib, &id, l.secrets.clone())?;
-            tunnel_id = Some(id.clone());
-            // Wait for the SSH login (which may include a host-key question for the person).
-            let started = Instant::now();
-            let local_port = loop {
-                let st = manager.tunnel_statuses().into_iter().find(|s| s.id == id);
-                match st {
-                    Some(s) if s.state == "running" => {
-                        if let Some(p) = s.listen.as_deref().and_then(|a| a.parse::<std::net::SocketAddr>().ok()).map(|a| a.port()) {
-                            break p;
-                        }
-                    }
-                    Some(s) if s.state == "error" => bail!("SSH via {}: {}", jump_cfg.name, s.message.unwrap_or_default()),
-                    None if started.elapsed() > Duration::from_secs(2) => bail!("SSH via {} failed", jump_cfg.name),
-                    _ => {}
-                }
-                if started.elapsed() > Duration::from_secs(240) {
-                    manager.stop_tunnel(&id);
-                    bail!("timed out connecting to {}", jump_cfg.name);
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            };
+            let (local_port, guard) = manager
+                .start_ephemeral_tunnel(
+                    l.library.clone(),
+                    jump,
+                    loopback.clone(),
+                    cfg.host.trim().to_string(),
+                    port,
+                    l.secrets.clone(),
+                )
+                .await
+                .map_err(|e| anyhow!("SSH via {}: {e:#}", jump_cfg.name))?;
+            tunnel_guard = Some(guard);
             (loopback, local_port, Some(jump_cfg.name.clone()))
         }
         None => (cfg.host.trim().to_string(), port, None),
     };
 
-    let cleanup_tunnel = |m: &Manager| {
-        if let Some(id) = &tunnel_id {
-            m.stop_tunnel(id);
-        }
-    };
-    let text = match rdp::rdp_file(&host, port, &cfg.username, &opts) {
-        Ok(t) => t,
-        Err(e) => {
-            cleanup_tunnel(&manager);
-            return Err(e);
-        }
-    };
+    let text = rdp::rdp_file(&host, port, &cfg.username, &opts)?;
     std::fs::create_dir_all(&l.rdp_dir)?;
     let file = l.rdp_dir.join(format!("{}.rdp", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&file, rdp::encode_utf16(&text)) {
-        cleanup_tunnel(&manager);
-        return Err(e.into());
-    }
+    std::fs::write(&file, rdp::encode_utf16(&text))?;
 
     let target = rdp::credential_target(&host);
     let pending = l.rdp_dir.join("pending-credentials.txt");
@@ -123,12 +90,10 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
                 cred::remove(&target);
                 note_pending(&pending, &target, false);
             }
-            cleanup_tunnel(&manager);
             return Err(e);
         }
     };
 
-    let m = manager.clone();
     std::thread::spawn(move || {
         let mut child = child;
         let _ = child.wait();
@@ -137,11 +102,11 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
             cred::remove(&target);
             note_pending(&pending, &target, false);
         }
-        if let Some(id) = tunnel_id {
+        if let Some(guard) = tunnel_guard {
             // Closed with the Remote Desktop window (after a moment for it to disconnect),
             // whatever else may still be holding a connection open.
             std::thread::sleep(Duration::from_secs(5));
-            m.stop_tunnel(&id);
+            drop(guard);
         }
     });
 
@@ -153,6 +118,7 @@ pub async fn open(manager: Arc<Manager>, l: Launch) -> anyhow::Result<String> {
 
 /// Adds or removes a credential target in the list of ones HubTerm created.
 fn note_pending(file: &Path, target: &str, add: bool) {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list: Vec<String> = std::fs::read_to_string(file).unwrap_or_default().lines().filter(|l| !l.is_empty() && *l != target).map(String::from).collect();
     if add {
         list.push(target.to_string());
@@ -184,7 +150,10 @@ pub fn cleanup_leftovers(rdp_dir: &Path) {
 
 #[cfg(windows)]
 fn spawn_mstsc(file: &Path) -> anyhow::Result<std::process::Child> {
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let exe = root.join("System32").join("mstsc.exe");
     std::process::Command::new(&exe).arg(file).spawn().map_err(|e| anyhow::anyhow!("couldn't start Remote Desktop ({}): {e}", exe.display()))
 }

@@ -1,7 +1,7 @@
 # HubTerm
 
 All-in-one terminal + SSH session manager for Windows (Tauri 2 + Rust + xterm.js).
-Current version: **1.1.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, Remote Desktop, key tool.
+Current version: **1.2.0** — terminals, SSH session manager, SFTP browser + editor, SSH tunnels, Remote Desktop, key tool.
 
 ## What works
 - Tabs and split panes (Ctrl+Shift+D), pane direction toggle, in-terminal search (Ctrl+Shift+F)

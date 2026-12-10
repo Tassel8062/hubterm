@@ -136,8 +136,7 @@ export class KeysView {
 
     const copy = el("button", "", "Copy public key");
     copy.addEventListener("click", () => {
-      void copyText(k.public_openssh);
-      toast("Public key copied");
+      void copyText(k.public_openssh).then((ok) => ok && toast("Public key copied"));
     });
     const saveBtn = el("button", this.savedPath ? "" : "primary", this.savedPath ? "Save again…" : "Save key files…");
     saveBtn.addEventListener("click", () => void this.save());
@@ -222,9 +221,14 @@ export class KeysView {
       "Use key for this session?",
       body,
       async () => {
-        await this.deps.useKeyForSession(sessionId, this.savedPath!);
-        toast(`“${name}” now uses ${this.savedPath}`);
-        return true;
+        try {
+          await this.deps.useKeyForSession(sessionId, this.savedPath!);
+          toast(`“${name}” now uses ${this.savedPath}`);
+          return true;
+        } catch (e) {
+          toast(errText(e), "error");
+          return false;
+        }
       },
       "Switch to key",
     );
@@ -241,9 +245,14 @@ export class KeysView {
       "Use key for session",
       body,
       async () => {
-        await this.deps.useKeyForSession(pick.value, this.savedPath!);
-        toast("Session updated");
-        return true;
+        try {
+          await this.deps.useKeyForSession(pick.value, this.savedPath!);
+          toast("Session updated");
+          return true;
+        } catch (e) {
+          toast(errText(e), "error");
+          return false;
+        }
       },
       "Use this key",
     );

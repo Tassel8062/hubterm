@@ -77,8 +77,17 @@ export function modal(title: string, body: HTMLElement, onOk: () => boolean | Pr
   };
   cancel.addEventListener("click", () => close(false));
   back.addEventListener("mousedown", (e) => e.target === back && close(false));
+  let busy = false;
   const submit = async () => {
-    if (await onOk()) close(true);
+    if (busy || finished) return;
+    busy = true;
+    ok.disabled = true;
+    try {
+      if (await onOk()) close(true);
+    } finally {
+      busy = false;
+      if (!finished) ok.disabled = false;
+    }
   };
   ok.addEventListener("click", submit);
   box.addEventListener("keydown", (e) => {

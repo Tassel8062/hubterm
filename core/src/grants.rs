@@ -17,8 +17,27 @@ pub fn is_network_path(p: &str) -> bool {
     (sep(t.first()) && sep(t.get(1))) || (sep(t.first()) && t.get(1) == Some(&'?') && t.get(2) == Some(&'?'))
 }
 
-fn normalize(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+fn normalize(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let mut cur = p;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+    Some(p.to_path_buf())
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -41,7 +60,12 @@ impl Grants {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let dirs: HashSet<PathBuf> = persisted.dirs.iter().map(|d| normalize(d)).collect();
+        let dirs: HashSet<PathBuf> = persisted
+            .dirs
+            .iter()
+            .filter(|d| !is_network_path(&d.to_string_lossy()))
+            .filter_map(|d| normalize(d))
+            .collect();
         Grants { path, files: Mutex::new(HashSet::new()), persistent: Mutex::new(dirs.clone()), dirs: Mutex::new(dirs) }
     }
 
@@ -50,7 +74,7 @@ impl Grants {
         if is_network_path(&p.to_string_lossy()) {
             return;
         }
-        let n = normalize(p);
+        let Some(n) = normalize(p) else { return };
         if n.is_dir() {
             self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(n);
         } else {
@@ -63,7 +87,7 @@ impl Grants {
         if is_network_path(&p.to_string_lossy()) {
             return;
         }
-        let n = normalize(p);
+        let Some(n) = normalize(p) else { return };
         self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(n.clone());
         let mut keep = self.persistent.lock().unwrap_or_else(|e| e.into_inner());
         keep.insert(n);
@@ -83,7 +107,7 @@ impl Grants {
         if is_network_path(&p.to_string_lossy()) {
             return false;
         }
-        let n = normalize(p);
+        let Some(n) = normalize(p) else { return false };
         if self.files.lock().unwrap_or_else(|e| e.into_inner()).contains(&n) {
             return true;
         }
@@ -112,7 +136,9 @@ mod tests {
         assert!(!g.allows(&root.join("secret.txt")), "granting a file doesn't open its folder");
         g.grant_dir_persistent(&dir);
         assert!(g.allows(&dir.join("sub/a.txt")));
+        assert!(g.allows(&dir.join("sub/new-file.txt")), "non-existent child inside granted dir is allowed");
         assert!(!g.allows(&dir.join("../secret.txt")), "no escaping with ..");
+        assert!(!g.allows(&dir.join("../nonexistent.txt")), "no escaping with .. for non-existent files");
 
         // Folder grants survive a restart; file grants don't.
         let g2 = Grants::load(Some(store));

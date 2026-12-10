@@ -77,6 +77,15 @@ impl TunnelStats {
 pub struct RemoteForwards {
     pub targets: Mutex<HashMap<u32, (String, u16)>>,
     pub stats: Arc<TunnelStats>,
+    pub sem: Arc<tokio::sync::Semaphore>,
+}
+
+struct ActiveGuard(Arc<TunnelStats>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 async fn pump<R, W>(mut r: R, mut w: W, counter: &AtomicU64)
@@ -100,30 +109,30 @@ where
 }
 
 /// Copies both ways between a local socket and an SSH channel, counting bytes.
-pub async fn bridge<C>(local: TcpStream, channel: C, stats: Arc<TunnelStats>)
+pub async fn bridge<C>(local: TcpStream, channel: C, stats: Arc<TunnelStats>, _permit: tokio::sync::OwnedSemaphorePermit)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     stats.active.fetch_add(1, Ordering::Relaxed);
     stats.total.fetch_add(1, Ordering::Relaxed);
+    let _guard = ActiveGuard(stats.clone());
     let _ = local.set_nodelay(true);
     let (lr, lw) = local.into_split();
     let (cr, cw) = tokio::io::split(channel);
     tokio::join!(pump(lr, cw, &stats.up), pump(cr, lw, &stats.down));
-    stats.active.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Accepts a forwarded connection from the server and connects it to the local target.
-pub fn spawn_remote_forward<C>(channel: C, target: (String, u16), stats: Arc<TunnelStats>)
+pub fn spawn_remote_forward<C>(channel: C, target: (String, u16), stats: Arc<TunnelStats>, permit: tokio::sync::OwnedSemaphorePermit)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let conn = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect((target.0.as_str(), target.1))).await;
         if let Ok(Ok(sock)) = conn {
-            bridge(sock, channel, stats).await;
+            bridge(sock, channel, stats, permit).await;
         }
-        // On failure the channel is dropped, which closes it for the remote client.
+        // On failure the channel and semaphore permit are dropped.
     });
 }
 
@@ -132,6 +141,7 @@ where
 pub struct SocksRequest {
     pub host: String,
     pub port: u16,
+    pub v4: bool,
 }
 
 /// Server side of the SOCKS5 handshake (no auth, CONNECT only). Also accepts SOCKS4/4a.
@@ -149,6 +159,9 @@ pub async fn socks_handshake(sock: &mut TcpStream) -> Result<SocksRequest> {
             sock.write_all(&[5, 0]).await?;
             let mut head = [0u8; 4];
             sock.read_exact(&mut head).await?;
+            if head[0] != 5 {
+                bail!("bad SOCKS5 request version");
+            }
             if head[1] != 1 {
                 sock.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
                 bail!("only SOCKS CONNECT is supported");
@@ -161,6 +174,9 @@ pub async fn socks_handshake(sock: &mut TcpStream) -> Result<SocksRequest> {
                 }
                 3 => {
                     let len = sock.read_u8().await? as usize;
+                    if len == 0 {
+                        bail!("empty SOCKS host name");
+                    }
                     let mut d = vec![0u8; len];
                     sock.read_exact(&mut d).await?;
                     String::from_utf8(d).map_err(|_| anyhow!("bad host name"))?
@@ -173,7 +189,7 @@ pub async fn socks_handshake(sock: &mut TcpStream) -> Result<SocksRequest> {
                 _ => bail!("bad SOCKS address type"),
             };
             let port = sock.read_u16().await?;
-            Ok(SocksRequest { host, port })
+            Ok(SocksRequest { host, port, v4: false })
         }
         4 => {
             let cmd = sock.read_u8().await?;
@@ -190,7 +206,7 @@ pub async fn socks_handshake(sock: &mut TcpStream) -> Result<SocksRequest> {
                 sock.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await?;
                 bail!("only SOCKS CONNECT is supported");
             }
-            Ok(SocksRequest { host, port })
+            Ok(SocksRequest { host, port, v4: true })
         }
         _ => bail!("not a SOCKS request"),
     }

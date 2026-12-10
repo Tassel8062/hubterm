@@ -23,6 +23,7 @@ pub struct KeyInfo {
 }
 
 pub const KINDS: &[&str] = &["ed25519", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384"];
+const MAX_KEY_BYTES: u64 = 1024 * 1024;
 
 fn describe(key: &PrivateKey) -> String {
     match key.algorithm() {
@@ -76,6 +77,10 @@ fn export(key: &PrivateKey, passphrase: Option<&str>) -> Result<KeyInfo> {
 /// Opens an existing private key (OpenSSH, PEM or PuTTY .ppk) and re-exports it as OpenSSH,
 /// optionally with a new passphrase. Use this to convert MobaXterm/PuTTY keys.
 pub fn load(path: &Path, passphrase: Option<&str>, new_passphrase: Option<&str>) -> Result<KeyInfo> {
+    let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if meta.len() > MAX_KEY_BYTES {
+        bail!("{} is too large to be an SSH private key", path.display());
+    }
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let key = decode_secret_key(&text, passphrase.filter(|p| !p.is_empty())).map_err(|e| {
         let msg = e.to_string().to_lowercase();
@@ -92,6 +97,9 @@ pub fn load(path: &Path, passphrase: Option<&str>, new_passphrase: Option<&str>)
 /// Unreadable or missing files return false; the login attempt then reports the real problem.
 pub fn needs_passphrase(path: &Path) -> bool {
     if crate::grants::is_network_path(&path.to_string_lossy()) {
+        return false;
+    }
+    if std::fs::metadata(path).map(|m| m.len() > MAX_KEY_BYTES).unwrap_or(true) {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(path) else { return false };
@@ -153,7 +161,10 @@ fn restrict_permissions(path: &Path) -> Result<()> {
 fn restrict_permissions(path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let system_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|r| Path::new(r).is_absolute())
+        .unwrap_or_else(|| r"C:\Windows".into());
     let run = |exe: &str, args: &[&std::ffi::OsStr]| -> Result<String> {
         let out = std::process::Command::new(format!(r"{system_root}\System32\{exe}")).args(args).creation_flags(CREATE_NO_WINDOW).output()?;
         if !out.status.success() {
@@ -183,6 +194,11 @@ fn key_id(line: &str) -> Option<String> {
 /// Returns a short description of what happened.
 pub async fn install_public_key(sftp: &SftpSession, public_line: &str) -> Result<String> {
     let public_line = public_line.trim();
+    if public_line.contains(['\r', '\n']) {
+        bail!("SSH public key must be a single line");
+    }
+    russh::keys::PublicKey::from_openssh(public_line)
+        .map_err(|_| anyhow!("that doesn't look like an SSH public key"))?;
     let id = key_id(public_line).ok_or_else(|| anyhow!("that doesn't look like an SSH public key"))?;
     let home = sftp.canonicalize(".").await?;
     let dir = crate::sftp::join(&home, ".ssh");

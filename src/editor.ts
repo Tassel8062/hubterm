@@ -63,12 +63,15 @@ export function createEditor(
     }),
   });
 
+  let destroyed = false;
   // Syntax highlighting by file name (nginx.conf, Dockerfile, *.yml, *.sh, …), loaded on demand.
   const desc = LanguageDescription.matchFilename(languages, filename) ?? guessByName(filename);
   if (desc) {
     desc
       .load()
-      .then((support) => view.dispatch({ effects: lang.reconfigure(support) }))
+      .then((support) => {
+        if (!destroyed) view.dispatch({ effects: lang.reconfigure(support) });
+      })
       .catch(() => {});
   }
 
@@ -76,7 +79,10 @@ export function createEditor(
     view,
     getText: () => view.state.doc.toString(),
     focus: () => view.focus(),
-    destroy: () => view.destroy(),
+    destroy: () => {
+      destroyed = true;
+      view.destroy();
+    },
     markClean: () => {
       clean = view.state.doc.toString();
       if (dirty) {

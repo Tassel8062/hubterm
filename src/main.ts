@@ -74,8 +74,10 @@ interface Pane {
   alive: boolean;
   ready: boolean;
   autoSwitched: boolean;
-  secrets: Record<string, string>;
+  pendingSecrets: Record<string, string>;
   decoder: TextDecoder;
+  escCarry: string;
+  dispose: () => void;
 }
 interface EditorDoc {
   backendId: string;
@@ -104,14 +106,26 @@ let focusedPane: Pane | null = null;
 const panesByBackend = new Map<string, Pane>();
 const earlyData = new Map<string, Uint8Array[]>();
 const readyEarly = new Set<string>();
+const earlyClosed = new Map<string, string | null>();
+const pendingShellCmd = new Map<string, { cmd: string; timer: number }>();
 let multiExec = false;
 let highlightOn = true;
-const collapsed = new Set<string>(JSON.parse(localStorage.getItem("collapsed") ?? "[]"));
+const collapsed = new Set<string>(
+  (() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("collapsed") ?? "[]");
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  })(),
+);
+let treeFilter = "";
 let sidebarMode: "sessions" | "sftp" = "sessions";
 
 const sftp = new SftpPanel($("#sftp"), { openEditor: (id, path) => void openEditor(id, path) });
 let tunnelsView: TunnelsView | null = null;
-const pendingTunnelStatus: TunnelStatus[] = [];
+const pendingTunnelStatus = new Map<string, TunnelStatus>();
 
 // ---------------------------------------------------------------- helpers
 
@@ -153,26 +167,63 @@ function setSidebar(mode: "sessions" | "sftp") {
 let RULES = buildRules(settings());
 // Split into escape sequences (left untouched) and plain text (highlighted).
 const ESC_SPLIT = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b.)/;
+const INCOMPLETE_ESC = /\x1b(?:\[[0-9;?]*[ -/]*|\][^\x07\x1b]*|[()])?$/;
+
+function highlightPlain(part: string): string {
+  if (!part || !RULES.length) return part;
+  const spans: { start: number; end: number; sgr: string }[] = [];
+  for (const r of RULES) {
+    r.re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = r.re.exec(part)) !== null) {
+      if (m[0].length === 0) {
+        r.re.lastIndex++;
+        continue;
+      }
+      const start = m.index;
+      const end = start + m[0].length;
+      if (!spans.some((s) => start < s.end && end > s.start)) {
+        spans.push({ start, end, sgr: r.sgr });
+      }
+    }
+  }
+  if (!spans.length) return part;
+  spans.sort((a, b) => a.start - b.start);
+  let out = "";
+  let pos = 0;
+  for (const s of spans) {
+    out += part.slice(pos, s.start) + `\x1b[${s.sgr}m` + part.slice(s.start, s.end) + "\x1b[22;39m";
+    pos = s.end;
+  }
+  return out + part.slice(pos);
+}
+
 function highlight(text: string): string {
   return text
     .split(ESC_SPLIT)
-    .map((part, i) => {
-      if (i % 2 === 1 || part.length === 0) return part;
-      let out = part;
-      for (const r of RULES) out = out.replace(r.re, (m) => `\x1b[${r.sgr}m${m}\x1b[22;39m`);
-      return out;
-    })
+    .map((part, i) => (i % 2 === 1 || part.length === 0 ? part : highlightPlain(part)))
     .join("");
 }
 
 // -------------------------------------------------------------- terminals
 
 function writeToPane(pane: Pane, bytes: Uint8Array) {
-  if (!highlightOn) {
+  if (!highlightOn || pane.term.buffer.active.type === "alternate") {
+    if (pane.escCarry) {
+      pane.term.write(pane.escCarry);
+      pane.escCarry = "";
+    }
     pane.term.write(bytes);
     return;
   }
-  pane.term.write(highlight(pane.decoder.decode(bytes, { stream: true })));
+  let text = pane.escCarry + pane.decoder.decode(bytes, { stream: true });
+  pane.escCarry = "";
+  const tail = INCOMPLETE_ESC.exec(text);
+  if (tail && tail[0].length < 256) {
+    pane.escCarry = tail[0];
+    text = text.slice(0, tail.index);
+  }
+  if (text) pane.term.write(highlight(text));
 }
 
 function sendInput(pane: Pane, data: string) {
@@ -191,9 +242,12 @@ function sessionLabel(cfgId: string | null): string {
   return cfg ? `${cfg.name} — ${cfg.username}@${cfg.host}` : "";
 }
 
-function createPane(tab: Tab, backendId: string, title: string, cfgId: string | null, secrets: Record<string, string>): Pane {
-  const elp = el("div", "pane");
-  staticHtml(elp, tpl`<div class="pane-head"><span class="pane-title"></span><span class="pane-actions"><span class="save" title="Save output to a text file (Ctrl+Shift+S)">⤓</span><span class="x" title="Close pane">✕</span></span></div><div class="term"></div>`);
+function createPane(tab: Tab, backendId: string, title: string, cfgId: string | null, pendingSecrets: Record<string, string>): Pane {
+  const elp = el("div", "pane" + (cfgId ? " connecting" : " ready"));
+  staticHtml(
+    elp,
+    tpl`<div class="pane-head"><span class="pane-head-left"><span class="pane-dot"></span><span class="pane-title"></span></span><span class="pane-actions"><span class="save" title="Save output to a text file (Ctrl+Shift+S)">⤓</span><span class="x" title="Close pane">✕</span></span></div><div class="term"></div>`,
+  );
   (elp.querySelector(".pane-title") as HTMLElement).textContent = title;
 
   const st = settings();
@@ -237,14 +291,15 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
     selecting = false;
     setTimeout(copySelection, 0); // let xterm finish the selection (double/triple click) first
   };
-  window.addEventListener("mouseup", release, true);
-  window.addEventListener("pointerup", release, true);
-  window.addEventListener("blur", () => {
+  const onBlur = () => {
     if (selecting) {
       selecting = false;
       setTimeout(copySelection, 0);
     }
-  });
+  };
+  window.addEventListener("mouseup", release, true);
+  window.addEventListener("pointerup", release, true);
+  window.addEventListener("blur", onBlur);
   // Safety net: if the release was missed (e.g. let go outside the window), copy once the
   // selection has stopped changing.
   let settle: number | undefined;
@@ -262,7 +317,40 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
   term.loadAddon(new WebLinksAddon((_e, uri) => void openLink(uri)));
   term.options.linkHandler = { activate: (_e, uri) => void openLink(uri), allowNonHttpProtocols: false };
 
-  const pane: Pane = { backendId, cfgId, title, term, fit, search, el: elp, alive: true, ready: false, autoSwitched: false, secrets, decoder: new TextDecoder() };
+  const ro = new ResizeObserver(() => {
+    if (elp.offsetWidth > 0) {
+      try {
+        fit.fit();
+      } catch {
+        /* not laid out yet */
+      }
+    }
+  });
+  const dispose = () => {
+    clearTimeout(settle);
+    window.removeEventListener("mouseup", release, true);
+    window.removeEventListener("pointerup", release, true);
+    window.removeEventListener("blur", onBlur);
+    ro.disconnect();
+    term.dispose();
+  };
+
+  const pane: Pane = {
+    backendId,
+    cfgId,
+    title,
+    term,
+    fit,
+    search,
+    el: elp,
+    alive: true,
+    ready: !cfgId,
+    autoSwitched: false,
+    pendingSecrets,
+    decoder: new TextDecoder(),
+    escCarry: "",
+    dispose,
+  };
 
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
@@ -286,7 +374,7 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
       return false;
     }
     // Let app-level shortcuts through to the window handler.
-    if (mod && e.shiftKey && ["t", "n", "d", "w", "b", "q", "s"].includes(e.key.toLowerCase())) return false;
+    if (mod && e.shiftKey && ["t", "n", "d", "w", "b", "q", "s", "l"].includes(e.key.toLowerCase())) return false;
     // App shortcuts that aren't Ctrl+letter, so shells/tmux keep their keys.
     if (mod && !e.shiftKey && [",", "=", "+", "-", "0"].includes(e.key)) return false;
     if (e.key === "F11") return false;
@@ -303,35 +391,73 @@ function createPane(tab: Tab, backendId: string, title: string, cfgId: string | 
   });
   term.onResize(({ cols, rows }) => {
     if (pane.alive) invoke("term_resize", { id: pane.backendId, cols, rows }).catch(() => {});
+    if (focusedPane === pane) updateStatusBar();
   });
   elp.addEventListener("mousedown", () => setFocus(pane));
-  (elp.querySelector(".x") as HTMLElement).addEventListener("click", () => closePane(tab, pane));
+  (elp.querySelector(".x") as HTMLElement).addEventListener("click", () => void closePane(tab, pane));
   (elp.querySelector(".save") as HTMLElement).addEventListener("click", () => void saveOutput(pane));
 
-  new ResizeObserver(() => {
-    if (elp.offsetWidth > 0) {
-      try {
-        fit.fit();
-      } catch {
-        /* not laid out yet */
-      }
-    }
-  }).observe(elp.querySelector(".term") as HTMLElement);
+  ro.observe(termEl);
 
   tab.panes.push(pane);
   tab.view.appendChild(elp);
-  term.open(elp.querySelector(".term") as HTMLElement);
+  term.open(termEl);
   panesByBackend.set(backendId, pane);
 
   for (const chunk of earlyData.get(backendId) ?? []) writeToPane(pane, chunk);
   earlyData.delete(backendId);
-  if (readyEarly.delete(backendId)) {
-    pane.ready = true;
-    rememberSecrets(secrets);
-  }
   setFocus(pane);
-  requestAnimationFrame(() => fit.fit());
+  if (readyEarly.delete(backendId)) markPaneReady(pane);
+  if (earlyClosed.has(backendId)) {
+    const reason = earlyClosed.get(backendId) ?? null;
+    earlyClosed.delete(backendId);
+    handlePaneClosed(pane, reason);
+  }
+  requestAnimationFrame(() => {
+    fit.fit();
+    updateStatusBar();
+  });
   return pane;
+}
+
+function markPaneReady(pane: Pane) {
+  pane.ready = true;
+  pane.el.classList.remove("connecting");
+  pane.el.classList.add("ready");
+  rememberSecrets(pane.pendingSecrets);
+  pane.pendingSecrets = {};
+  sftp.markReady(pane.backendId);
+  if (focusedPane === pane) {
+    syncSftp();
+    updateStatusBar();
+    // Like MobaXterm: show the file browser automatically the first time a session logs in.
+    if (!pane.autoSwitched && settings().autoSftp) {
+      pane.autoSwitched = true;
+      setSidebar("sftp");
+    }
+  }
+}
+
+function handlePaneClosed(pane: Pane, reason: string | null) {
+  pane.alive = false;
+  pane.ready = false;
+  pane.pendingSecrets = {};
+  pane.el.classList.remove("connecting", "ready");
+  pane.el.classList.add("dead");
+  // A wrong or changed password: forget it so the next attempt asks again.
+  if (pane.cfgId && /authentication failed|passphrase|rejected|password required/i.test(reason ?? "")) {
+    const cfg = library.sessions.find((s) => s.id === pane.cfgId);
+    if (cfg) forgetSecrets(chainFor(cfg).map((s) => s.id));
+  }
+  sftp.forget(pane.backendId);
+  if (pane.cfgId) pane.term.write("\r\n\x1b[90m[session ended — press Enter to reconnect, or close this pane]\x1b[0m\r\n");
+  else pane.term.write("\r\n\x1b[90m[process exited — close this pane]\x1b[0m\r\n");
+  renderTree();
+  renderTabs();
+  if (focusedPane === pane) {
+    syncSftp();
+    updateStatusBar();
+  }
 }
 
 function setFocus(pane: Pane) {
@@ -339,6 +465,7 @@ function setFocus(pane: Pane) {
   for (const p of allPanes()) p.el.classList.toggle("focus", p === pane && (activeTab?.panes.length ?? 0) > 1);
   pane.term.focus();
   syncSftp();
+  updateStatusBar();
 }
 
 /** Points the SFTP panel at the session the user is looking at. */
@@ -354,19 +481,32 @@ function syncSftp() {
   else sftp.show(null);
 }
 
-function closePane(tab: Tab, pane: Pane) {
+function closeSearch() {
+  document.querySelectorAll(".search").forEach((n) => n.remove());
+}
+
+async function closePane(tab: Tab, pane: Pane) {
+  if (pane.alive && pane.cfgId && settings().confirmCloseLive) {
+    activate(tab);
+    if (!(await askConfirm("Close pane", `“${pane.title}” is a live SSH session. Disconnect and close it?`, "Close"))) return;
+  }
+  closeSearch();
   invoke("term_close", { id: pane.backendId }).catch(() => {});
   panesByBackend.delete(pane.backendId);
+  earlyData.delete(pane.backendId);
+  readyEarly.delete(pane.backendId);
+  earlyClosed.delete(pane.backendId);
   sftp.forget(pane.backendId);
-  pane.term.dispose();
+  pane.dispose();
   pane.el.remove();
   tab.panes = tab.panes.filter((p) => p !== pane);
   if (focusedPane === pane) focusedPane = null;
-  if (tab.panes.length === 0) void closeTab(tab);
+  if (tab.panes.length === 0) await closeTab(tab);
   else {
     setFocus(tab.panes[tab.panes.length - 1]);
     renderTabs();
     renderTree();
+    updateStatusBar();
   }
 }
 
@@ -381,6 +521,7 @@ function newTab(): Tab {
 }
 
 function activate(tab: Tab) {
+  closeSearch();
   activeTab = tab;
   for (const t of tabs) {
     t.view.classList.toggle("active", t === tab);
@@ -388,6 +529,7 @@ function activate(tab: Tab) {
   }
   renderTabs();
   $("#empty").style.display = tabs.length ? "none" : "flex";
+  updateStatusBar();
   requestAnimationFrame(() => {
     if (tab.tool) return;
     if (tab.editor) {
@@ -412,11 +554,15 @@ async function closeTab(tab: Tab) {
     const name = tab.editor.path.split("/").pop();
     if (!(await askConfirm("Unsaved changes", `“${name}” has unsaved changes. Close it anyway and lose them?`, "Discard changes"))) return;
   }
+  closeSearch();
   for (const p of tab.panes) {
     invoke("term_close", { id: p.backendId }).catch(() => {});
     panesByBackend.delete(p.backendId);
+    earlyData.delete(p.backendId);
+    readyEarly.delete(p.backendId);
+    earlyClosed.delete(p.backendId);
     sftp.forget(p.backendId);
-    p.term.dispose();
+    p.dispose();
   }
   tab.editor?.editor.destroy();
   if (tab.tool === "tunnels") tunnelsView = null;
@@ -431,6 +577,7 @@ async function closeTab(tab: Tab) {
     renderTabs();
     $("#empty").style.display = "flex";
     syncSftp();
+    updateStatusBar();
   }
   renderTree();
 }
@@ -587,7 +734,7 @@ function tabMenu(e: MouseEvent, t: Tab) {
   const cfg = library.sessions.find((x) => x.id === pane?.cfgId);
   contextMenu(e, [
     { label: "Save output to text file…", disabled: !pane, run: () => pane && void saveOutput(pane) },
-    { label: "Copy all output", disabled: !pane, run: () => pane && void copyText(terminalText(pane.term)).then(() => toast("Output copied")) },
+    { label: "Copy all output", disabled: !pane, run: () => pane && void copyText(terminalText(pane.term)).then((ok) => ok && toast("Output copied")) },
     { label: "Clear scrollback", disabled: !pane, run: () => pane?.term.clear() },
     "-",
     { label: "Open another tab of this session", disabled: !cfg, run: () => cfg && void openSession(cfg) },
@@ -695,12 +842,12 @@ function openTool(kind: "tunnels" | "keys" | "settings") {
       secretsFor: (sessionId) => {
         const cfg = library.sessions.find((s) => s.id === sessionId);
         if (!cfg) return Promise.resolve(undefined);
-        const open = allPanes().find((p) => p.cfgId === cfg.id && Object.keys(p.secrets).length);
-        return open ? Promise.resolve(open.secrets) : resolveSecrets(chainFor(cfg));
+        return resolveSecrets(chainFor(cfg));
       },
       onRunningCountChange: setTunnelBadge,
     });
-    for (const st of pendingTunnelStatus.splice(0)) tunnelsView.onStatus(st);
+    for (const st of pendingTunnelStatus.values()) tunnelsView.onStatus(st);
+    pendingTunnelStatus.clear();
   } else {
     new KeysView(inner, {
       openSessions: () =>
@@ -724,6 +871,51 @@ const runningTunnels = new Set<string>();
 function setTunnelBadge(n: number) {
   $("#btn-tunnels").textContent = n ? `⇄ Tunnels · ${n}` : "⇄ Tunnels";
   $("#btn-tunnels").classList.toggle("on", n > 0);
+  const sbTun = $("#sb-tunnels");
+  sbTun.style.display = n > 0 ? "" : "none";
+  sbTun.textContent = `⇄ ${n} tunnel${n === 1 ? "" : "s"}`;
+  sbTun.classList.toggle("on", n > 0);
+}
+
+function updateStatusBar() {
+  const dot = $("#sb-conn .sb-dot");
+  const text = $("#sb-conn-text");
+  const dims = $("#sb-dims");
+  if (activeTab?.tool) {
+    dot.className = "sb-dot idle";
+    text.textContent = tabTitle(activeTab);
+    dims.textContent = "";
+  } else if (activeTab?.editor) {
+    dot.className = "sb-dot live";
+    text.textContent = `Editing ${activeTab.editor.path}`;
+    dims.textContent = activeTab.editor.editor.isDirty() ? "Unsaved" : "Saved";
+  } else if (focusedPane) {
+    const p = focusedPane;
+    const cfg = p.cfgId ? library.sessions.find((s) => s.id === p.cfgId) : undefined;
+    if (!p.alive) {
+      dot.className = "sb-dot dead";
+      text.textContent = `${p.title} · Disconnected`;
+    } else if (cfg) {
+      dot.className = p.ready ? "sb-dot live" : "sb-dot connecting";
+      text.textContent = `${p.ready ? "Connected" : "Connecting"} · ${cfg.username}@${cfg.host}:${cfg.port}`;
+    } else {
+      dot.className = "sb-dot live";
+      text.textContent = `Local · ${p.title}`;
+    }
+    dims.textContent = `${p.term.cols}×${p.term.rows}`;
+  } else {
+    dot.className = "sb-dot idle";
+    const liveCount = allPanes().filter((p) => p.alive).length;
+    text.textContent = liveCount ? `${liveCount} active terminal${liveCount === 1 ? "" : "s"}` : "Ready";
+    dims.textContent = "";
+  }
+  const sbMulti = $("#sb-multi");
+  sbMulti.style.display = multiExec ? "" : "none";
+  sbMulti.classList.toggle("warn", multiExec);
+  const sbHl = $("#sb-hl");
+  sbHl.textContent = highlightOn ? "Highlight: ON" : "Highlight: OFF";
+  sbHl.classList.toggle("on", highlightOn);
+  $("#sb-theme").textContent = settings().uiTheme === "light" ? "☀ Light" : "☾ Dark";
 }
 
 // --------------------------------------------------------- opening sessions
@@ -801,13 +993,8 @@ async function openRdp(cfg: SessionConfig) {
 async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string, string>) {
   if (cfg.kind === "local") return openLocal(cfg.local_shell, tab);
   if (cfg.kind === "rdp") return openRdp(cfg);
-  let secrets = known;
-  if (!secrets) {
-    // Reuse secrets from another open tab of the same session so a second tab doesn't ask again.
-    const open = allPanes().find((p) => p.cfgId === cfg.id && Object.keys(p.secrets).length);
-    secrets = open?.secrets ?? (await resolveSecrets(chainFor(cfg)));
-    if (!secrets) return;
-  }
+  const secrets = known ?? (await resolveSecrets(chainFor(cfg)));
+  if (!secrets) return;
   try {
     const id = await withBitwarden<string>("open_ssh", { sessionId: cfg.id, secrets, ...INITIAL });
     const t = tab ?? newTab();
@@ -822,27 +1009,36 @@ async function openSession(cfg: SessionConfig, tab?: Tab, known?: Record<string,
 async function reconnect(pane: Pane) {
   const cfg = library.sessions.find((s) => s.id === pane.cfgId);
   if (!cfg) return;
-  if (!Object.keys(pane.secrets).length) {
-    const fresh = await resolveSecrets(chainFor(cfg));
-    if (!fresh) return;
-    pane.secrets = fresh;
-  }
+  const fresh = await resolveSecrets(chainFor(cfg));
+  if (!fresh) return;
   try {
     pane.term.write("\r\n");
-    const id = await withBitwarden<string>("open_ssh", { sessionId: cfg.id, secrets: pane.secrets, cols: pane.term.cols, rows: pane.term.rows });
+    const id = await withBitwarden<string>("open_ssh", { sessionId: cfg.id, secrets: fresh, cols: pane.term.cols, rows: pane.term.rows });
     panesByBackend.delete(pane.backendId);
     sftp.forget(pane.backendId);
     pane.backendId = id;
     pane.alive = true;
-    pane.ready = readyEarly.delete(id);
+    pane.ready = false;
+    pane.pendingSecrets = fresh;
     pane.decoder = new TextDecoder();
-    pane.el.classList.remove("dead");
+    pane.escCarry = "";
+    pane.el.classList.remove("dead", "ready");
+    pane.el.classList.add("connecting");
     panesByBackend.set(id, pane);
     for (const chunk of earlyData.get(id) ?? []) writeToPane(pane, chunk);
     earlyData.delete(id);
+    if (readyEarly.delete(id)) markPaneReady(pane);
+    if (earlyClosed.has(id)) {
+      const reason = earlyClosed.get(id) ?? null;
+      earlyClosed.delete(id);
+      handlePaneClosed(pane, reason);
+    }
     renderTree();
     renderTabs();
-    if (focusedPane === pane) syncSftp();
+    if (focusedPane === pane) {
+      syncSftp();
+      updateStatusBar();
+    }
   } catch (e) {
     toast("Reconnect failed: " + errText(e), "error");
   }
@@ -853,7 +1049,7 @@ async function splitActive() {
   const pane = focusedPane;
   if (!tab || tab.editor || tab.tool || !pane) return toast("Focus a terminal to split it");
   const cfg = library.sessions.find((s) => s.id === pane.cfgId);
-  if (cfg) await openSession(cfg, tab, pane.secrets);
+  if (cfg) await openSession(cfg, tab);
   else await openLocal(null, tab);
 }
 
@@ -866,8 +1062,21 @@ function openCount(cfgId: string): number {
 function renderTree() {
   const root = $("#tree");
   root.replaceChildren();
-  const folderSet = new Set<string>(library.folders);
-  for (const s of library.sessions) {
+  const q = treeFilter.trim().toLowerCase();
+  const filtering = q.length > 0;
+  const matches = (s: SessionConfig) =>
+    !filtering ||
+    s.name.toLowerCase().includes(q) ||
+    s.host.toLowerCase().includes(q) ||
+    s.username.toLowerCase().includes(q) ||
+    s.folder.toLowerCase().includes(q) ||
+    s.kind.toLowerCase().includes(q);
+  const shownSessions = library.sessions.filter(matches);
+  const countEl = $("#tree-count");
+  countEl.textContent = library.sessions.length ? (filtering ? `${shownSessions.length}/${library.sessions.length}` : String(library.sessions.length)) : "";
+
+  const folderSet = new Set<string>(filtering ? [] : library.folders);
+  for (const s of shownSessions) {
     const parts = s.folder.split("/").filter(Boolean);
     for (let i = 1; i <= parts.length; i++) folderSet.add(parts.slice(0, i).join("/"));
   }
@@ -875,12 +1084,16 @@ function renderTree() {
     const depth = path ? path.split("/").length : 0;
     const subs = [...folderSet].filter((f) => f.split("/").length === depth + 1 && (path === "" || f.startsWith(path + "/"))).sort();
     for (const f of subs) {
-      const isCollapsed = collapsed.has(f);
+      const isCollapsed = !filtering && collapsed.has(f);
       const row = el("div", "node folder", `${isCollapsed ? "▸" : "▾"} 📁 ${f.split("/").pop()}`);
       row.addEventListener("click", () => {
         if (collapsed.has(f)) collapsed.delete(f);
         else collapsed.add(f);
-        localStorage.setItem("collapsed", JSON.stringify([...collapsed]));
+        try {
+          localStorage.setItem("collapsed", JSON.stringify([...collapsed]));
+        } catch {
+          /* ignore */
+        }
         renderTree();
       });
       row.addEventListener("contextmenu", (e) => folderMenu(e, f));
@@ -891,19 +1104,24 @@ function renderTree() {
         build(kids, f);
       }
     }
-    for (const s of library.sessions.filter((x) => x.folder.split("/").filter(Boolean).join("/") === path).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const s of shownSessions.filter((x) => x.folder.split("/").filter(Boolean).join("/") === path).sort((a, b) => a.name.localeCompare(b.name))) {
       const n = openCount(s.id);
       const row = el("div", "node" + (n > 0 ? " open" : ""));
-      const meta = s.kind === "local" ? "local" : `${s.kind === "rdp" ? "RDP " : ""}${s.username ? s.username + "@" : ""}${s.host}`;
-      row.append(el("span", "dot"), renderIcon(s.icon, s.kind), el("span", "nm", s.name), el("span", "meta", meta));
-      row.title = `${s.name} — ${meta}${n ? ` (${n} open)` : ""}\nDouble-click to connect`;
+      const meta = s.kind === "local" ? "local" : `${s.username ? s.username + "@" : ""}${s.host}`;
+      const badge = s.kind === "rdp" ? el("span", "kind-tag rdp", "RDP") : null;
+      row.append(el("span", "dot"), renderIcon(s.icon, s.kind), el("span", "nm", s.name));
+      if (badge) row.appendChild(badge);
+      row.appendChild(el("span", "meta", meta));
+      row.title = `${s.name} — ${s.kind === "rdp" ? "RDP " : ""}${meta}${n ? ` (${n} open)` : ""}\nDouble-click to connect`;
       row.addEventListener("dblclick", () => void openSession(s));
       row.addEventListener("contextmenu", (e) => sessionMenu(e, s));
       parent.appendChild(row);
     }
   };
   build(root, "");
-  if (!library.sessions.length && !library.folders.length) {
+  if (filtering && !shownSessions.length) {
+    root.appendChild(el("div", "tree-empty", `No sessions match “${treeFilter.trim()}”.`));
+  } else if (!library.sessions.length && !library.folders.length) {
     staticHtml(root, tpl`<div class="tree-empty">No saved sessions yet.<br>Click “＋ Session”, use Quick connect, or <a href="#" id="tree-import">import from MobaXterm</a>.</div>`);
     root.querySelector("#tree-import")?.addEventListener("click", (ev) => {
       ev.preventDefault();
@@ -1153,7 +1371,13 @@ function editSession(existing: SessionConfig | null, folder = "") {
     c.kind = kind.value as SessionConfig["kind"];
     c.folder = folderIn.value.split(/[/\\]/).map((s) => s.trim()).filter(Boolean).join("/");
     c.host = host.value.trim();
-    c.port = parseInt(port.value, 10) || (c.kind === "rdp" ? 3389 : 22);
+    const rawPort = port.value.trim();
+    const parsedPort = rawPort ? Number(rawPort) : c.kind === "rdp" ? 3389 : 22;
+    if (c.kind !== "local" && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+      toast("Port must be between 1 and 65535", "error");
+      return false;
+    }
+    c.port = c.kind === "local" ? 22 : parsedPort;
     c.username = user.value.trim();
     c.auth = auth.value as "password" | "key" | "agent";
     c.secret_source = source.value === "bitwarden" && (c.kind === "rdp" || c.auth !== "agent") ? "bitwarden" : null;
@@ -1233,11 +1457,14 @@ function openSearch(pane: Pane) {
 // -------------------------------------------------------------- quick connect
 
 function quickConnect(text: string) {
-  const m = text.trim().match(/^(?:ssh\s+)?(?:([^@\s]+)@)?([^:\s]+)(?::(\d{1,5}))?$/);
+  const m = text.trim().match(/^(?:ssh\s+)?(?:([^@\s]+)@)?(\[[^\]]+\]|[^:\s]+)(?::(\d{1,5}))?$/);
   if (!m) return toast("Use the form user@host or user@host:port", "error");
   const username = m[1] ?? "root";
-  const host = m[2];
-  const port = m[3] ? parseInt(m[3], 10) : 22;
+  const host = m[2].startsWith("[") && m[2].endsWith("]") ? m[2].slice(1, -1) : m[2];
+  const port = m[3] ? Number(m[3]) : 22;
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return toast("Port must be between 1 and 65535", "error");
+  }
   const saved = library.sessions.find((s) => s.kind === "ssh" && s.host === host && s.port === port && s.username === username);
   let cfg = saved;
   if (!cfg) {
@@ -1313,6 +1540,7 @@ function toggleSidebar() {
   $("#sidebar").style.display = hidden ? "" : "none";
   $("#resizer").style.display = hidden ? "" : "none";
   requestAnimationFrame(() => activeTab?.panes.forEach((p) => p.fit.fit()));
+  updateStatusBar();
 }
 
 async function toggleFullscreen() {
@@ -1340,6 +1568,7 @@ function showShortcuts() {
     ["Ctrl+Shift+T", "New local shell"],
     ["Ctrl+Shift+N", "New saved session"],
     ["Ctrl+Shift+Q", "Quick connect"],
+    ["Ctrl+Shift+L", "Filter saved sessions"],
     ["Ctrl+Shift+D", "Split the current pane"],
     ["Ctrl+Shift+W", "Close tab"],
     ["Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"],
@@ -1396,8 +1625,6 @@ function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
         {
           label: "Exit",
           run: async () => {
-            const live = allPanes().filter((p) => p.alive && p.cfgId).length;
-            if (live && settings().confirmCloseLive && !(await askConfirm("Exit HubTerm", `${live} SSH session${live === 1 ? " is" : "s are"} still connected. Disconnect and exit?`, "Exit"))) return;
             const { getCurrentWindow } = await import("@tauri-apps/api/window");
             await getCurrentWindow().close();
           },
@@ -1416,7 +1643,7 @@ function buildMenus(shellSelect: HTMLSelectElement): MenuBar {
         { label: "Clear scrollback", disabled: noTerm, run: () => focusedTerm()?.clear() },
         "-",
         { label: "Save output to text file…", shortcut: "Ctrl+Shift+S", disabled: noTerm, run: () => focusedPane && void saveOutput(focusedPane) },
-        { label: "Copy all output", disabled: noTerm, run: () => focusedPane && void copyText(terminalText(focusedPane.term)).then(() => toast("Output copied")) },
+        { label: "Copy all output", disabled: noTerm, run: () => focusedPane && void copyText(terminalText(focusedPane.term)).then((ok) => ok && toast("Output copied")) },
       ],
     },
     {
@@ -1486,6 +1713,7 @@ function applySettingsToTerminals() {
     (p.el.querySelector(".term") as HTMLElement).style.background = termTheme().background ?? "";
   }
   requestAnimationFrame(() => activeTab?.panes.forEach((p) => p.fit.fit()));
+  updateStatusBar();
 }
 
 async function boot() {
@@ -1542,6 +1770,16 @@ async function boot() {
       arr.push(bytes);
       earlyData.set(ev.payload.id, arr);
     }
+    const pending = pendingShellCmd.get(ev.payload.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingShellCmd.delete(ev.payload.id);
+      setTimeout(() => {
+        if (panesByBackend.get(ev.payload.id)?.alive) {
+          void invoke("term_write", { id: ev.payload.id, data: toB64(enc.encode(pending.cmd + "\r")) });
+        }
+      }, 250);
+    }
   });
   await listen<string>("ssh-ready", (ev) => {
     const pane = panesByBackend.get(ev.payload);
@@ -1549,52 +1787,32 @@ async function boot() {
       readyEarly.add(ev.payload);
       return;
     }
-    pane.ready = true;
-    rememberSecrets(pane.secrets);
-    sftp.markReady(pane.backendId);
-    if (focusedPane === pane) {
-      syncSftp();
-      // Like MobaXterm: show the file browser automatically the first time a session logs in.
-      if (!pane.autoSwitched && settings().autoSftp) {
-        pane.autoSwitched = true;
-        setSidebar("sftp");
-      }
-    }
+    markPaneReady(pane);
   });
   await listen<{ id: string; reason: string | null }>("term-closed", (ev) => {
-    const pane = panesByBackend.get(ev.payload.id);
-    if (!pane) return;
-    pane.alive = false;
-    pane.ready = false;
-    pane.el.classList.add("dead");
-    // A wrong or changed password: forget it so the next attempt asks again.
-    if (pane.cfgId && /authentication failed|passphrase|rejected|password required/i.test(ev.payload.reason ?? "")) {
-      const cfg = library.sessions.find((s) => s.id === pane.cfgId);
-      if (cfg) forgetSecrets(chainFor(cfg).map((s) => s.id));
-      pane.secrets = {};
+    const pending = pendingShellCmd.get(ev.payload.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingShellCmd.delete(ev.payload.id);
     }
-    sftp.forget(pane.backendId);
-    if (pane.cfgId) pane.term.write("\r\n\x1b[90m[session ended — press Enter to reconnect, or close this pane]\x1b[0m\r\n");
-    else pane.term.write("\r\n\x1b[90m[process exited — close this pane]\x1b[0m\r\n");
-    renderTree();
-    renderTabs();
-    if (focusedPane === pane) syncSftp();
+    const pane = panesByBackend.get(ev.payload.id);
+    if (!pane) {
+      earlyClosed.set(ev.payload.id, ev.payload.reason);
+      return;
+    }
+    handlePaneClosed(pane, ev.payload.reason);
   });
   await listen<TransferEvent>("sftp-transfer", (ev) => sftp.onTransfer(ev.payload));
   await listen<HostKeyPrompt>("host-key-prompt", (ev) => askHostKey(ev.payload));
   await listen<TunnelStatus>("tunnel-status", (ev) => {
     const st = ev.payload;
-    if (st.id.startsWith("rdp-")) {
-      // Private tunnel behind a Remote Desktop window; only failures are worth a mention.
-      if (st.state === "error") toast(`Remote Desktop SSH hop failed: ${st.message}`, "error");
-      return;
-    }
+    if (st.id.startsWith("rdp-")) return;
     if (st.state === "running" || st.state === "reconnecting" || st.state === "starting") runningTunnels.add(st.id);
     else runningTunnels.delete(st.id);
     setTunnelBadge(runningTunnels.size);
     if (tunnelsView) tunnelsView.onStatus(st);
     else {
-      pendingTunnelStatus.push(st);
+      pendingTunnelStatus.set(st.id, st);
       if (st.state === "error") toast(`Tunnel failed: ${st.message}`, "error");
     }
   });
@@ -1604,22 +1822,45 @@ async function boot() {
 
   $("#btn-new").addEventListener("click", () => editSession(null));
   $("#btn-local").addEventListener("click", () => void openLocal(shellSelect.value || null));
+  $("#welcome-local").addEventListener("click", () => void openLocal(shellSelect.value || null));
+  $("#welcome-new").addEventListener("click", () => editSession(null));
+  $("#welcome-quick").addEventListener("click", () => $<HTMLInputElement>("#quick-input").focus());
+  $("#welcome-moba").addEventListener("click", () => void importMobaXterm(libraryDeps));
   $("#btn-folder").addEventListener("click", () => void newFolder());
   $("#btn-libmenu").addEventListener("click", (e) => libraryMenu(e));
   $("#btn-split").addEventListener("click", () => void splitActive());
   $("#btn-orient").addEventListener("click", () => {
-    if (!activeTab || activeTab.editor) return;
+    if (!activeTab || activeTab.editor || activeTab.tool) return;
     activeTab.dir = activeTab.dir === "row" ? "column" : "row";
     activeTab.view.style.flexDirection = activeTab.dir;
     requestAnimationFrame(() => activeTab?.panes.forEach((p) => p.fit.fit()));
   });
+  const filterInput = $<HTMLInputElement>("#tree-filter");
+  filterInput.addEventListener("input", () => {
+    treeFilter = filterInput.value;
+    renderTree();
+  });
+  filterInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && filterInput.value) {
+      e.preventDefault();
+      filterInput.value = "";
+      treeFilter = "";
+      renderTree();
+    }
+  });
   const multiBtn = $("#btn-multi");
-  multiBtn.addEventListener("click", () => {
+  const toggleMulti = () => {
     multiExec = !multiExec;
     multiBtn.classList.toggle("on", multiExec);
     document.body.classList.toggle("multi", multiExec);
+    updateStatusBar();
     toast(multiExec ? "Multi-exec ON: keystrokes go to every open terminal" : "Multi-exec off");
-  });
+  };
+  multiBtn.addEventListener("click", toggleMulti);
+  $("#sb-multi").addEventListener("click", toggleMulti);
+  $("#sb-tunnels").addEventListener("click", () => openTool("tunnels"));
+  $("#sb-hl").addEventListener("click", () => updateSettings({ highlightEnabled: !settings().highlightEnabled }));
+  $("#sb-theme").addEventListener("click", () => updateSettings({ uiTheme: settings().uiTheme === "light" ? "dark" : "light" }));
   const hlBtn = $("#btn-hl");
   hlBtn.classList.toggle("on", highlightOn);
   hlBtn.addEventListener("click", () => {
@@ -1633,6 +1874,30 @@ async function boot() {
   });
   $("#side-sessions").addEventListener("click", () => setSidebar("sessions"));
   $("#side-sftp").addEventListener("click", () => setSidebar("sftp"));
+
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    let askingClose = false;
+    await getCurrentWindow().onCloseRequested(async (event) => {
+      const live = allPanes().filter((p) => p.alive && p.cfgId).length;
+      const dirty = tabs.filter((t) => t.editor?.editor.isDirty()).length;
+      const needLiveConfirm = live > 0 && settings().confirmCloseLive;
+      if (!needLiveConfirm && !dirty) return;
+      if (askingClose) {
+        event.preventDefault();
+        return;
+      }
+      askingClose = true;
+      const parts: string[] = [];
+      if (needLiveConfirm) parts.push(`${live} SSH session${live === 1 ? " is" : "s are"} still connected`);
+      if (dirty) parts.push(`${dirty} edited file${dirty === 1 ? " has" : "s have"} unsaved changes`);
+      const ok = await askConfirm("Exit HubTerm", `${parts.join(" and ")}. Close HubTerm anyway?`, "Exit");
+      askingClose = false;
+      if (!ok) event.preventDefault();
+    });
+  } catch {
+    /* outside Tauri */
+  }
 
   window.addEventListener("keydown", (e) => {
     if (menuBar.isOpen()) return;
@@ -1658,7 +1923,14 @@ async function boot() {
     else if (k === "w" && activeTab) (e.preventDefault(), void closeTab(activeTab));
     else if (k === "b") (e.preventDefault(), toggleSidebar());
     else if (k === "q") (e.preventDefault(), $("#quick-input").focus());
-    else if (k === "s" && focusedTerm() && focusedPane) (e.preventDefault(), void saveOutput(focusedPane));
+    else if (k === "l") {
+      e.preventDefault();
+      $("#sidebar").style.display = "";
+      $("#resizer").style.display = "";
+      setSidebar("sessions");
+      filterInput.focus();
+      filterInput.select();
+    } else if (k === "s" && focusedTerm() && focusedPane) (e.preventDefault(), void saveOutput(focusedPane));
   });
   window.addEventListener("contextmenu", (e) => {
     if ((e.target as HTMLElement).closest(".term")) {
@@ -1676,9 +1948,11 @@ async function boot() {
         // Typed into the shell this opened — never whichever tab happens to have focus later.
         const id = await openLocal(shell?.id ?? null);
         if (!id) return;
-        setTimeout(() => {
+        const timer = window.setTimeout(() => {
+          pendingShellCmd.delete(id);
           if (panesByBackend.get(id)?.alive) void invoke("term_write", { id, data: toB64(enc.encode(command + "\r")) });
-        }, 1200);
+        }, 1800);
+        pendingShellCmd.set(id, { cmd: command, timer });
       })();
     },
   });
@@ -1688,6 +1962,7 @@ async function boot() {
   setSidebar("sessions");
   renderTree();
   renderTabs();
+  updateStatusBar();
 }
 
 window.open = () => null;

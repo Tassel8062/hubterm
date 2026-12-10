@@ -104,8 +104,8 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
     let mut out = MobaImport::default();
     let mut in_bookmarks = false;
     let mut folder = String::new();
-    // Jump hosts are created once per (host, port, user) and shared.
-    let mut gateways: HashMap<(String, u16, String), String> = HashMap::new();
+    // Jump hosts are created once per (host, port, user, previous_hop) and shared.
+    let mut gateways: HashMap<(String, u16, String, Option<String>), String> = HashMap::new();
     let mut gateway_sessions: Vec<SessionConfig> = vec![];
     let join_root = |f: &str| -> String {
         let f = f.split('\\').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
@@ -206,11 +206,17 @@ pub fn parse(text: &str, root: &str) -> MobaImport {
             for (i, gh) in hosts.iter().enumerate() {
                 let gp = ports.get(i).and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0).unwrap_or(22);
                 let gu = users.get(i).map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| username.clone());
-                let k = (gh.clone(), gp, gu.clone());
+                let k = (gh.clone(), gp, gu.clone(), previous.clone());
                 let id = gateways
                     .entry(k)
                     .or_insert_with(|| {
-                        let gkey = keys.get(i).and_then(|k| expand_path(k)).filter(|k| !crate::grants::is_network_path(k));
+                        let raw_gkey = keys.get(i).and_then(|k| expand_path(k));
+                        let gkey = if raw_gkey.as_deref().is_some_and(crate::grants::is_network_path) {
+                            out.warnings.push(format!("Jump {gu}@{gh}: key file on a network share was removed ({})", raw_gkey.unwrap_or_default()));
+                            None
+                        } else {
+                            raw_gkey
+                        };
                         let g = SessionConfig {
                             id: new_id(),
                             name: format!("Jump {gu}@{gh}"),

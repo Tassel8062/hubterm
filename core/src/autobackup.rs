@@ -3,7 +3,7 @@
 //! no passwords are ever included (HubTerm doesn't store any).
 
 use crate::store::{KnownHost, Library};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,10 @@ impl BackupConfig {
         }
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -133,8 +136,14 @@ pub fn write_as(folder: &Path, bundle: &Bundle, keep: u32, machine: &str) -> Res
         n += 1;
     }
     let tmp = path.with_extension("partial");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(bundle)?).with_context(|| format!("couldn't write to {}", folder.display()))?;
-    std::fs::rename(&tmp, &path)?;
+    if let Err(e) = std::fs::write(&tmp, serde_json::to_vec_pretty(bundle)?) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::Error::from(e).context(format!("couldn't write to {}", folder.display())));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     prune(folder, keep.max(1) as usize, &mine);
     Ok(path)
 }

@@ -74,19 +74,31 @@ pub fn entries(recent: &[RecentSession]) -> (Vec<Entry>, Vec<Entry>) {
     let recent = recent
         .iter()
         .filter(|r| valid_id(&r.id))
-        .map(|r| Entry {
-            title: r.name.chars().filter(|c| !c.is_control()).take(80).collect(),
-            description: r.detail.chars().filter(|c| !c.is_control()).take(120).collect(),
-            args: format!("{SESSION_ARG}{}", r.id),
-            icon: r.rdp.then(|| (system32("mstsc.exe"), 0)),
+        .map(|r| {
+            let clean_title: String = r.name.chars().filter(|c| !c.is_control()).take(80).collect();
+            let clean_detail: String = r.detail.chars().filter(|c| !c.is_control()).take(120).collect();
+            let title = if clean_title.trim().is_empty() {
+                if clean_detail.trim().is_empty() { "Session".into() } else { clean_detail.clone() }
+            } else {
+                clean_title
+            };
+            Entry {
+                title,
+                description: clean_detail,
+                args: format!("{SESSION_ARG}{}", r.id),
+                icon: r.rdp.then(|| (system32("mstsc.exe"), 0)),
+            }
         })
         .collect();
     (tasks, recent)
 }
 
+static JUMPLIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Rebuilds the taskbar menu on a background thread (COM calls can take a moment).
 pub fn update(recent: Vec<RecentSession>) {
     std::thread::spawn(move || {
+        let _guard = JUMPLIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(exe) = std::env::current_exe() else { return };
         let (tasks, recent) = entries(&recent);
         imp::apply(&exe, &tasks, &recent);

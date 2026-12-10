@@ -67,6 +67,16 @@ impl HostKeyGate {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
+        struct PendingGuard<'a> {
+            pending: &'a Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+            id: String,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+            }
+        }
+        let _guard = PendingGuard { pending: &self.pending, id: id.clone() };
         let prompt = HostKeyPrompt {
             id: id.clone(),
             host: host.to_string(),
@@ -76,7 +86,6 @@ impl HostKeyGate {
             expected: expected.clone(),
         };
         if !self.sink.host_key_prompt(&prompt) {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return match expected {
                 None => {
                     self.known_hosts.remember(host, port, &fp);
@@ -88,7 +97,6 @@ impl HostKeyGate {
             };
         }
         let answer = tokio::time::timeout(Self::PROMPT_TIMEOUT, rx).await;
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         match answer {
             Ok(Ok(true)) => {
                 self.known_hosts.remember(host, port, &fp);
@@ -105,6 +113,9 @@ impl HostKeyGate {
 
 /// Most simultaneous connections one tunnel accepts.
 const MAX_TUNNEL_CONNECTIONS: u64 = 256;
+
+/// Dropping this guard shuts down a private ephemeral tunnel (used for jumped RDP windows).
+pub struct TunnelGuard(#[allow(dead_code)] tokio::sync::oneshot::Sender<()>);
 
 struct RunningTunnel {
     stop: Arc<tokio::sync::Notify>,
@@ -179,7 +190,7 @@ impl Manager {
 
     // ---------------------------------------------------------------- local
 
-    pub fn open_local(&self, shell_id: Option<&str>, cols: u16, rows: u16) -> Result<String> {
+    pub fn open_local(self: &Arc<Self>, shell_id: Option<&str>, cols: u16, rows: u16) -> Result<String> {
         let all = shells::detect();
         let shell = shell_id
             .and_then(|id| all.iter().find(|s| s.id == id))
@@ -200,23 +211,27 @@ impl Manager {
         let writer = pair.master.take_writer()?;
         let id = uuid::Uuid::new_v4().to_string();
 
-        let sink = self.sink.clone();
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), Entry::Local(LocalEntry { master: pair.master, writer, child }));
+
+        let this = self.clone();
         let rid = id.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => sink.data(&rid, &buf[..n]),
+                    Ok(n) => this.sink.data(&rid, &buf[..n]),
                 }
             }
-            sink.closed(&rid, None);
+            if let Some(Entry::Local(mut l)) = this.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid) {
+                let _ = l.child.try_wait();
+            }
+            this.sink.closed(&rid, None);
         });
 
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Entry::Local(LocalEntry { master: pair.master, writer, child }));
         Ok(id)
     }
 
@@ -253,7 +268,8 @@ impl Manager {
             let reason = match result {
                 Ok(()) => None,
                 Err(e) => {
-                    this.say(&sid, &format!("\x1b[31m✗ {e:#}\x1b[0m"));
+                    let clean = strip_ctrl(&format!("{e:#}"));
+                    this.say(&sid, &format!("\x1b[31m✗ {clean}\x1b[0m"));
                     Some(format!("{e:#}"))
                 }
             };
@@ -279,11 +295,30 @@ impl Manager {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
         shared: &SshShared,
     ) -> Result<()> {
-        self.say(id, &format!("\x1b[90mConnecting to {}@{}:{} …\x1b[0m", cfg.username, cfg.host, cfg.port));
+        self.say(id, &format!("\x1b[90mConnecting to {}@{}:{} …\x1b[0m", strip_ctrl(&cfg.username), strip_ctrl(&cfg.host), cfg.port));
         let mut notes = Vec::new();
-        let handle = Arc::new(connect_chain(&library, &cfg, &secrets, &self.gate, &mut notes, 0, None).await?);
+        let handle = {
+            let mut cancelled = false;
+            let connected = tokio::select! {
+                _ = async {
+                    while let Some(cmd) = rx.recv().await {
+                        if matches!(cmd, Cmd::Close) {
+                            break;
+                        }
+                    }
+                } => {
+                    cancelled = true;
+                    None
+                }
+                res = connect_chain(&library, &cfg, &secrets, &self.gate, &mut notes, 0, None) => Some(res?),
+            };
+            if cancelled {
+                return Ok(());
+            }
+            Arc::new(connected.unwrap())
+        };
         for n in &notes {
-            self.say(id, &format!("\x1b[33m{n}\x1b[0m"));
+            self.say(id, &format!("\x1b[33m{}\x1b[0m", strip_ctrl(n)));
         }
 
         let mut channel = handle.channel_open_session().await?;
@@ -551,6 +586,64 @@ impl Manager {
         Ok(())
     }
 
+    /// Opens a private local port-forward tunnel (used for jumped Remote Desktop windows) without
+    /// registering it in the user's saved tunnels list or emitting tunnel-status UI events.
+    /// Dropping the returned guard shuts the tunnel down cleanly.
+    pub async fn start_ephemeral_tunnel(
+        self: &Arc<Self>,
+        library: Library,
+        session_id: &str,
+        listen_host: String,
+        target_host: String,
+        target_port: u16,
+        secrets: HashMap<String, String>,
+    ) -> Result<(u16, TunnelGuard)> {
+        let session = library.find(session_id).cloned().ok_or_else(|| anyhow!("the jump host session was deleted"))?;
+        if session.kind != SessionKind::Ssh {
+            bail!("jump host must be an SSH session");
+        }
+        let mut notes = Vec::new();
+        let handle = Arc::new(connect_chain(&library, &session, &secrets, &self.gate, &mut notes, 0, None).await?);
+        let listener = tokio::net::TcpListener::bind((listen_host.as_str(), 0))
+            .await
+            .map_err(|e| tunnels::bind_error(&listen_host, 0, e))?;
+        let local_port = listener.local_addr()?.port();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let stats = Arc::new(TunnelStats::default());
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_TUNNEL_CONNECTIONS as usize));
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((sock, peer)) = accepted else { continue };
+                        while conns.try_join_next().is_some() {}
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            drop(sock);
+                            continue;
+                        };
+                        let handle = handle.clone();
+                        let stats = stats.clone();
+                        let th = target_host.clone();
+                        conns.spawn(async move {
+                            if let Ok(ch) = handle
+                                .channel_open_direct_tcpip(th, target_port as u32, peer.ip().to_string(), peer.port() as u32)
+                                .await
+                            {
+                                tunnels::bridge(sock, ch.into_stream(), stats, permit).await;
+                            }
+                        });
+                    }
+                }
+            }
+            conns.abort_all();
+            drop(listener);
+            let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        });
+        Ok((local_port, TunnelGuard(stop_tx)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_tunnel_once(
         &self,
@@ -563,11 +656,15 @@ impl Manager {
         ever_ran: &mut bool,
         publish: &(dyn Fn(&'static str, Option<String>, Option<String>) + Send + Sync),
     ) -> Result<TunnelEnd> {
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_TUNNEL_CONNECTIONS as usize));
         let forwards = (cfg.kind == TunnelKind::Remote).then(|| {
-            Arc::new(RemoteForwards { targets: Mutex::new(HashMap::new()), stats: stats.clone() })
+            Arc::new(RemoteForwards { targets: Mutex::new(HashMap::new()), stats: stats.clone(), sem: sem.clone() })
         });
         let mut notes = Vec::new();
-        let connected = connect_chain(library, session, secrets, &self.gate, &mut notes, 0, forwards.clone()).await;
+        let connected = tokio::select! {
+            _ = stop.notified() => return Ok(TunnelEnd::Stopped),
+            res = connect_chain(library, session, secrets, &self.gate, &mut notes, 0, forwards.clone()) => res,
+        };
         let handle = match connected {
             Ok(h) => Arc::new(h),
             // After a drop, keep retrying (network may be down); first connection errors are final.
@@ -578,6 +675,7 @@ impl Manager {
         let host = if cfg.listen_host.trim().is_empty() { "127.0.0.1".to_string() } else { cfg.listen_host.trim().to_string() };
 
         let mut remote_label = None;
+        let mut bound_remote_port: Option<u32> = None;
         let listener = match cfg.kind {
             TunnelKind::Local | TunnelKind::Dynamic => {
                 let l = tokio::net::TcpListener::bind((host.as_str(), cfg.listen_port))
@@ -592,6 +690,7 @@ impl Manager {
                     .await
                     .map_err(|e| anyhow!("the server refused to listen on {host}:{} ({e}). Check AllowTcpForwarding / GatewayPorts in its sshd_config", cfg.listen_port))?;
                 let port = if port == 0 { cfg.listen_port as u32 } else { port };
+                bound_remote_port = Some(port);
                 let target = (cfg.target_host.clone(), cfg.target_port);
                 if let Some(f) = &forwards {
                     let mut t = f.targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -626,21 +725,19 @@ impl Manager {
                 accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                     let Ok((mut sock, peer)) = accepted else { continue };
                     // Don't let a flood of connections exhaust the PC or the server.
-                    if stats.active.load(Ordering::Relaxed) >= MAX_TUNNEL_CONNECTIONS {
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
                         drop(sock);
                         continue;
-                    }
+                    };
                     let handle = handle.clone();
                     let stats = stats.clone();
                     let kind = cfg.kind;
                     let (th, tp) = (cfg.target_host.clone(), cfg.target_port);
                     conns.spawn(async move {
                         let (host, port, v4) = if kind == TunnelKind::Dynamic {
-                            let mut first = [0u8; 1];
-                            let v4 = sock.peek(&mut first).await.map(|_| first[0] == 4).unwrap_or(false);
                             // A client that never finishes the SOCKS handshake is dropped after 10 s.
                             match tokio::time::timeout(std::time::Duration::from_secs(10), tunnels::socks_handshake(&mut sock)).await {
-                                Ok(Ok(req)) => (req.host, req.port, v4),
+                                Ok(Ok(req)) => (req.host, req.port, req.v4),
                                 _ => return,
                             }
                         } else {
@@ -654,7 +751,7 @@ impl Manager {
                                 if kind == TunnelKind::Dynamic && tunnels::socks_reply(&mut sock, v4, true).await.is_err() {
                                     return;
                                 }
-                                tunnels::bridge(sock, ch.into_stream(), stats).await;
+                                tunnels::bridge(sock, ch.into_stream(), stats, permit).await;
                             }
                             Err(_) => {
                                 if kind == TunnelKind::Dynamic {
@@ -669,11 +766,15 @@ impl Manager {
         conns.abort_all();
         drop(listener);
         if cfg.kind == TunnelKind::Remote {
-            let _ = handle.cancel_tcpip_forward(host.clone(), cfg.listen_port as u32).await;
+            let _ = handle.cancel_tcpip_forward(host.clone(), bound_remote_port.unwrap_or(cfg.listen_port as u32)).await;
         }
         let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
         Ok(end)
     }
+}
+
+fn strip_ctrl(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
@@ -681,10 +782,10 @@ fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
         .jump_host_id
         .as_deref()
         .and_then(|j| library.find(j))
-        .map(|j| j.name.clone())
+        .map(|j| strip_ctrl(&j.name))
         .unwrap_or_else(|| "none".into());
     let rows = [
-        ("Host".to_string(), format!("{}@{}:{}", cfg.username, cfg.host, cfg.port)),
+        ("Host".to_string(), format!("{}@{}:{}", strip_ctrl(&cfg.username), strip_ctrl(&cfg.host), cfg.port)),
         ("Auth".to_string(), match cfg.auth { AuthMethod::Password => "password".into(), AuthMethod::Key => "public key".into(), AuthMethod::Agent => "SSH agent".into() }),
         ("Jump host".to_string(), jump),
         ("SFTP browser".to_string(), "enabled (left sidebar)".to_string()),
@@ -733,11 +834,11 @@ impl client::Handler for ClientHandler {
         let target = fwd.targets.lock().unwrap_or_else(|e| e.into_inner()).get(&connected_port).cloned();
         if let Some(target) = target {
             // Same cap as local tunnels: a server can't make this PC open endless connections.
-            if fwd.stats.active.load(Ordering::Relaxed) >= MAX_TUNNEL_CONNECTIONS {
+            let Ok(permit) = fwd.sem.clone().try_acquire_owned() else {
                 return Ok(()); // dropping `reply` rejects
-            }
+            };
             reply.accept().await;
-            tunnels::spawn_remote_forward(channel.into_stream(), target, fwd.stats.clone());
+            tunnels::spawn_remote_forward(channel.into_stream(), target, fwd.stats.clone(), permit);
         }
         Ok(())
     }
@@ -755,7 +856,7 @@ type Connected = Handle<ClientHandler>;
 /// Tries every key the agent offers. The server is asked first whether it accepts a key, so the agent
 /// (and e.g. Bitwarden's approval prompt) is only asked to sign with a key that will work.
 /// Returns Ok(true) on success, Ok(false) if no key was accepted.
-async fn auth_with_agent<S>(handle: &mut Connected, user: &str, only_key: Option<&str>, mut agent: russh::keys::agent::client::AgentClient<S>, keys_seen: &mut usize) -> Result<bool>
+async fn auth_with_agent<S>(handle: &mut Connected, user: &str, only_key: Option<&str>, mut agent: russh::keys::agent::client::AgentClient<S>, keys_seen: &mut usize, keys_tried: &mut usize) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -771,6 +872,7 @@ where
                 continue;
             }
         }
+        *keys_tried += 1;
         let hash = if matches!(key.algorithm(), Algorithm::Rsa { .. }) { handle.best_supported_rsa_hash().await?.flatten() } else { None };
         match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
             Ok(r) if r.success() => return Ok(true),
@@ -785,13 +887,14 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
     use russh::keys::agent::client::AgentClient;
     let mut problems: Vec<String> = Vec::new();
     let mut keys_seen = 0usize;
+    let mut keys_tried = 0usize;
 
     // Explicit socket (tests, or a non-default agent).
     #[cfg(unix)]
     if let Some(path) = std::env::var_os("HUBTERM_SSH_AUTH_SOCK").or_else(|| std::env::var_os("SSH_AUTH_SOCK")) {
         match AgentClient::connect_uds(&path).await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen, &mut keys_tried).await? {
                     return Ok(());
                 }
             }
@@ -803,7 +906,7 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
         // Bitwarden, 1Password and the Windows OpenSSH agent all serve this pipe.
         match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen, &mut keys_tried).await? {
                     return Ok(());
                 }
             }
@@ -812,16 +915,21 @@ async fn authenticate_agent(handle: &mut Connected, cfg: &SessionConfig) -> Resu
         // Pageant / MobAgent.
         match AgentClient::connect_pageant().await {
             Ok(agent) => {
-                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen).await? {
+                if auth_with_agent(handle, &cfg.username, cfg.agent_key.as_deref(), agent, &mut keys_seen, &mut keys_tried).await? {
                     return Ok(());
                 }
             }
             Err(_) => problems.push("Pageant isn't running".into()),
         }
     }
-    if keys_seen > 0 {
+    if keys_seen > 0 && keys_tried == 0 {
+        if let Some(want) = cfg.agent_key.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            bail!("none of the {keys_seen} key(s) in your SSH agent matched “{want}” — check the “Only this key” setting on this session");
+        }
+    }
+    if keys_tried > 0 {
         bail!(
-            "the server didn't accept any of the {keys_seen} key(s) your SSH agent offered — add the right public key to ~/.ssh/authorized_keys for {} (SSH keys tab → Install on server)",
+            "the server didn't accept any of the {keys_tried} key(s) your SSH agent offered — add the right public key to ~/.ssh/authorized_keys for {} (SSH keys tab → Install on server)",
             cfg.username
         );
     }
@@ -874,7 +982,7 @@ async fn authenticate(handle: &mut Connected, cfg: &SessionConfig, secret: Optio
                     anyhow!("could not load key {path}: {e}")
                 }
             })?;
-            let hash = handle.best_supported_rsa_hash().await?.flatten();
+            let hash = if matches!(key.algorithm(), Algorithm::Rsa { .. }) { handle.best_supported_rsa_hash().await?.flatten() } else { None };
             let res = handle
                 .authenticate_publickey(cfg.username.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await?;
@@ -935,7 +1043,12 @@ fn connect_chain<'a>(
                 });
                 client::connect_stream(ssh_config(), channel.into_stream(), handler).await?
             }
-            None => client::connect(ssh_config(), (cfg.host.as_str(), cfg.port), handler).await?,
+            None => tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                client::connect(ssh_config(), (cfg.host.as_str(), cfg.port), handler),
+            )
+            .await
+            .map_err(|_| anyhow!("connection to {}:{} timed out", cfg.host, cfg.port))??,
         };
         if let Some(n) = note.lock().unwrap_or_else(|e| e.into_inner()).take() {
             notes.push(n);

@@ -1,6 +1,6 @@
 // SFTP file browser shown in the left sidebar for the focused SSH session.
 import { invoke } from "@tauri-apps/api/core";
-import { settings, updateSettings } from "./settings";
+import { onSettingsChange, settings, updateSettings } from "./settings";
 import { askConfirm, askText, contextMenu, el, errText, humanSize, MenuItem, toast, copyText, staticHtml, tpl } from "./ui";
 
 export interface RemoteEntry {
@@ -31,8 +31,10 @@ interface SessionView {
   entries: RemoteEntry[];
   error: string | null;
   loading: boolean;
+  loadSeq: number;
   selected: Set<string>;
   anchor: string | null;
+  cursor: string | null;
 }
 
 interface TransferRow {
@@ -77,6 +79,7 @@ export class SftpPanel {
   private current: string | null = null;
   private showHidden = settings().sftpShowHidden;
   private transfers = new Map<string, TransferRow>();
+  private earlyTransfers = new Map<string, TransferEvent>();
 
   private empty = el("div", "sftp-empty");
   private main = el("div", "sftp-main");
@@ -108,9 +111,23 @@ export class SftpPanel {
       this.showHidden = !this.showHidden;
       updateSettings({ sftpShowHidden: this.showHidden });
       this.hiddenBtn.classList.toggle("on", this.showHidden);
+    onSettingsChange((st) => {
+      if (this.showHidden !== st.sftpShowHidden) {
+        this.showHidden = st.sftpShowHidden;
+        this.hiddenBtn.classList.toggle("on", this.showHidden);
+        this.renderList();
+      }
+    });
       this.renderList();
     });
     this.hiddenBtn.classList.toggle("on", this.showHidden);
+    onSettingsChange((st) => {
+      if (this.showHidden !== st.sftpShowHidden) {
+        this.showHidden = st.sftpShowHidden;
+        this.hiddenBtn.classList.toggle("on", this.showHidden);
+        this.renderList();
+      }
+    });
 
     this.pathInput.spellcheck = false;
     this.pathInput.addEventListener("keydown", (e) => {
@@ -157,7 +174,7 @@ export class SftpPanel {
   /** Called whenever the focused pane changes. */
   show(backendId: string | null, label = "", ready = false) {
     if (backendId && !this.sessions.has(backendId)) {
-      this.sessions.set(backendId, { label, ready, cwd: null, entries: [], error: null, loading: false, selected: new Set(), anchor: null });
+      this.sessions.set(backendId, { label, ready, cwd: null, entries: [], error: null, loading: false, loadSeq: 0, selected: new Set(), anchor: null, cursor: null });
     }
     this.current = backendId;
     const v = this.view();
@@ -218,18 +235,22 @@ export class SftpPanel {
   private async load(id: string, dir: string, keepSelection = false) {
     const v = this.sessions.get(id);
     if (!v) return;
+    const seq = ++v.loadSeq;
     v.loading = true;
     if (id === this.current) this.renderStatus();
     try {
       const entries = await invoke<RemoteEntry[]>("sftp_list", { id, dir });
+      if (v.loadSeq !== seq) return;
       v.entries = entries;
       if (!keepSelection || v.cwd !== dir) {
         v.selected.clear();
         v.anchor = null;
+        v.cursor = null;
       }
       v.cwd = dir;
       v.error = null;
     } catch (e) {
+      if (v.loadSeq !== seq) return;
       if (v.cwd === null) v.error = errText(e);
       else toast(errText(e), "error");
     }
@@ -326,13 +347,16 @@ export class SftpPanel {
         if (!toggle) v.selected.clear();
         for (let i = Math.min(a, b); i <= Math.max(a, b); i++) v.selected.add(names[i]);
       }
+      v.cursor = path;
     } else if (toggle) {
       if (v.selected.has(path)) v.selected.delete(path);
       else v.selected.add(path);
       v.anchor = path;
+      v.cursor = path;
     } else {
       v.selected = new Set([path]);
       v.anchor = path;
+      v.cursor = path;
     }
     this.paintSelection();
     this.list.focus();
@@ -383,11 +407,12 @@ export class SftpPanel {
       this.paintSelection();
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const idx = items.findIndex((x) => x.path === v.anchor);
-      const next = items[Math.max(0, Math.min(items.length - 1, idx + (e.key === "ArrowDown" ? 1 : -1)))];
+      const idx = items.findIndex((x) => x.path === (v.cursor ?? v.anchor));
+      const base = idx < 0 ? (e.key === "ArrowDown" ? -1 : items.length) : idx;
+      const next = items[Math.max(0, Math.min(items.length - 1, base + (e.key === "ArrowDown" ? 1 : -1)))];
       if (next) {
         this.select(next.path, false, e.shiftKey);
-        this.list.querySelector(".sftp-row.sel:last-of-type")?.scrollIntoView({ block: "nearest" });
+        this.list.querySelector<HTMLElement>(`.sftp-row[data-path="${CSS.escape(next.path)}"]`)?.scrollIntoView({ block: "nearest" });
       }
     }
   }
@@ -518,13 +543,22 @@ export class SftpPanel {
     const ev: TransferEvent = { transfer_id: tid, direction, name, local_path: "", done_bytes: 0, total_bytes: 0, finished: false, error: null };
     this.transfers.set(tid, { ev, backendId, remoteDir, row });
     this.transferBox.appendChild(row);
-    this.renderTransfer(tid);
-    this.renderTransferHeader();
+    const early = this.earlyTransfers.get(tid);
+    if (early) {
+      this.earlyTransfers.delete(tid);
+      this.onTransfer(early);
+    } else {
+      this.renderTransfer(tid);
+      this.renderTransferHeader();
+    }
   }
 
   onTransfer(ev: TransferEvent) {
     const t = this.transfers.get(ev.transfer_id);
-    if (!t) return;
+    if (!t) {
+      this.earlyTransfers.set(ev.transfer_id, ev);
+      return;
+    }
     t.ev = ev;
     this.renderTransfer(ev.transfer_id);
     if (ev.finished) {

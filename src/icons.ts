@@ -73,9 +73,11 @@ async function shrinkImage(dataUrl: string): Promise<string> {
   const c = document.createElement("canvas");
   c.width = c.height = size;
   const ctx = c.getContext("2d")!;
-  const scale = Math.min(size / img.naturalWidth, size / img.naturalHeight) || 1;
-  const w = img.naturalWidth * scale;
-  const h = img.naturalHeight * scale;
+  const nw = img.naturalWidth || size;
+  const nh = img.naturalHeight || size;
+  const scale = Math.min(size / nw, size / nh);
+  const w = nw * scale;
+  const h = nh * scale;
   ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
   return c.toDataURL("image/png");
 }
@@ -122,13 +124,14 @@ export function pickIcon(current: unknown): Promise<SessionIcon | null | undefin
           b.classList.add("sel");
           showPreview();
         });
-        b.addEventListener("dblclick", () => (document.querySelector(".backdrop:last-child .modal .primary") as HTMLButtonElement | null)?.click());
+        b.addEventListener("dblclick", () => body.closest(".modal")?.querySelector<HTMLButtonElement>(".primary")?.click());
         grid.appendChild(b);
       }
     };
     const suggested = () => fill(Object.entries(SUGGESTED_ICONS));
     let seq = 0;
-    search.addEventListener("input", async () => {
+    let timer: number | undefined;
+    const runSearch = async () => {
       const q = search.value.trim().toLowerCase().replace(/\s+/g, "-");
       if (!q) return suggested();
       const mine = ++seq;
@@ -139,6 +142,10 @@ export function pickIcon(current: unknown): Promise<SessionIcon | null | undefin
       const hits = Object.entries(all).filter(([n]) => n.includes(q));
       hits.sort((a, b) => (a[0].startsWith(q) ? 0 : 1) - (b[0].startsWith(q) ? 0 : 1) || a[0].length - b[0].length);
       fill(hits.slice(0, 160));
+    };
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => void runSearch(), 120);
     });
     for (const [c, label] of ICON_COLORS) {
       const sw = el("button", "swatch" + (c === color ? " sel" : ""));

@@ -185,7 +185,15 @@ export function buildRules(s: Settings): { re: RegExp; sgr: string }[] {
   for (const r of s.highlightRules) {
     if (!r.text.trim()) continue;
     try {
-      const src = r.regex ? r.text : `\\b${r.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`;
+      let src: string;
+      if (r.regex) {
+        src = r.text;
+      } else {
+        const escaped = r.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pre = /^\w/.test(r.text) ? "\\b" : "";
+        const post = /\w$/.test(r.text) ? "\\b" : "";
+        src = `${pre}${escaped}${post}`;
+      }
       rules.push({ re: new RegExp(src, "gi"), sgr: SGR[r.color] ?? SGR.red });
     } catch {
       /* skip bad regex */
@@ -336,6 +344,8 @@ export class SettingsView {
               text.classList.add("bad");
               return;
             }
+          } else {
+            text.classList.remove("bad");
           }
           updateSettings({ highlightRules: list });
         };
