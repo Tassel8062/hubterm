@@ -380,20 +380,41 @@ button.primary:hover:not(:disabled), .actions .primary:hover:not(:disabled) { ba
 button.icon:hover:not(:disabled) { background: var(--panel2); border-color: transparent; }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 
-/* Toolbar & tabs polish */
+/* Toolbar & flush tabs */
 #toolbar { gap: 5px; padding: 6px 10px; }
 .brand { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; font-size: 13.5px; letter-spacing: 0.2px; }
 #quick-input { border-radius: 6px; padding: 4px 10px; }
-#tabs { gap: 2px; padding: 4px 8px 0; background: var(--chrome); border-bottom: 1px solid var(--line); min-height: 33px; }
+#tabs { gap: 0; padding: 0; background: var(--chrome); border-bottom: 1px solid var(--line); min-height: 32px; }
 #tabs:empty { display: none; }
 .tab {
-  border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0;
-  padding: 5px 10px 6px 12px; font-size: 12.5px; transition: background-color 0.12s ease, color 0.12s ease;
+  border: 0; border-right: 1px solid var(--line); border-radius: 0;
+  padding: 6px 10px 6px 12px; font-size: 12.5px; background: transparent;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 .tab:hover { background: var(--chrome-hi); color: var(--text); }
-.tab.active { background: var(--well); border-color: var(--line); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
+.tab.active {
+  background: var(--term-bg); color: var(--text);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+:root[data-theme="light"] .tab.active { background: var(--bg); }
 .tab .x { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 11px; opacity: 0.55; }
 .tab .x:hover { opacity: 1; background: rgba(248, 113, 113, 0.18); color: var(--danger); }
+
+/* Edge-to-edge frameless terminal workspace */
+#resizer { width: 5px; margin-left: -2px; margin-right: -3px; background: transparent; z-index: 5; }
+#resizer::after { display: none; }
+#resizer:hover, body.resizing #resizer { background: var(--accent-d); }
+#workspace { background: var(--term-bg); }
+#views { margin: 0; }
+.view.active { gap: 0; }
+.view.active:has(.pane + .pane) { gap: 1px; background: var(--line); }
+.pane { border: 0; border-radius: 0; overflow: hidden; background: var(--term-bg); box-shadow: none; }
+.pane.focus { border: 0; box-shadow: none; }
+.pane:only-child .pane-head { display: none; }
+.pane-head { background: var(--chrome); border-bottom: 1px solid var(--line); padding: 3px 10px; }
+.pane.focus .pane-head { box-shadow: inset 0 2px 0 var(--accent); }
+.term { background: var(--term-bg); padding: 0; }
+.term .xterm { padding: 6px 4px 4px 8px; height: 100%; box-sizing: border-box; }
 
 /* Sidebar filter, count pill & session rows */
 .side-title { display: inline-flex; align-items: center; gap: 6px; }
@@ -422,10 +443,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 /* Welcome / empty workspace */
-#empty { inset: 0; padding: 24px; overflow: auto; }
+#empty { inset: 0; padding: 24px; overflow: auto; background: var(--bg); container-type: inline-size; }
 .welcome-card {
-  width: 100%; max-width: 560px; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 12px; padding: 28px 28px 22px; box-shadow: var(--card-shadow); text-align: center;
+  width: 100%; max-width: 660px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; padding: 26px 26px 22px; box-shadow: var(--card-shadow); text-align: center;
 }
 .welcome-mark {
   width: 44px; height: 44px; margin: 0 auto 10px; border-radius: 11px;
@@ -434,23 +455,27 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 }
 .welcome-card h2 { margin: 0 0 6px; font-size: 20px; font-weight: 600; color: var(--text); }
 .welcome-sub { margin: 0 0 18px; color: var(--dim); font-size: 13px; }
-.welcome-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; text-align: left; }
+.welcome-actions {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px; margin-bottom: 16px; text-align: left;
+}
 .welcome-btn {
-  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 10px;
+  width: 100%; min-width: 0; padding: 11px 12px; border-radius: 8px; text-align: left;
   background: var(--panel2); border: 1px solid var(--line); color: var(--text);
 }
 .welcome-btn:hover { border-color: var(--accent-d); background: var(--chrome-hi); transform: translateY(-1px); }
 .welcome-btn.primary-card { border-color: var(--accent-d); background: var(--accent-soft); }
 .welcome-btn .wb-ic {
-  width: 28px; height: 28px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center;
   background: var(--panel); border: 1px solid var(--line); color: var(--accent); font-size: 14px; flex: none;
 }
-.welcome-btn .wb-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
-.welcome-btn .wb-text b { font-size: 12.5px; font-weight: 600; }
-.welcome-btn .wb-text span { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.welcome-btn kbd { font-size: 10px; color: var(--dim); flex: none; }
-.welcome-card .hint { margin: 0 auto; font-size: 11.5px; line-height: 1.5; }
-@media (max-width: 780px) { .welcome-actions { grid-template-columns: 1fr; } }
+.welcome-btn .wb-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; text-align: left; }
+.welcome-btn .wb-text b { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.welcome-btn .wb-text span { font-size: 11px; color: var(--dim); white-space: normal; line-height: 1.3; }
+.welcome-btn kbd { font-size: 10px; padding: 2px 5px; color: var(--dim); flex: none; white-space: nowrap; }
+.welcome-card .hint { margin: 0 auto; font-size: 11.5px; line-height: 1.5; max-width: 540px; }
+@container (max-width: 620px) { .welcome-actions { grid-template-columns: 1fr; } }
 
 /* Bottom status bar */
 #statusbar {

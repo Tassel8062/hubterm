@@ -1,6 +1,6 @@
 [package]
 name = "hubterm"
-version = "1.2.0"
+version = "1.2.1"
 description = "All-in-one terminal, SSH and session manager"
 edition = "2021"
 

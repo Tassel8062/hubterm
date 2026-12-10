@@ -791,7 +791,7 @@ fn session_card(library: &Library, cfg: &SessionConfig) -> Vec<String> {
         ("SFTP browser".to_string(), "enabled (left sidebar)".to_string()),
         ("X11-forwarding".to_string(), "off".to_string()),
     ];
-    let width = rows.iter().map(|(k, v)| k.chars().count() + v.chars().count() + 4).max().unwrap_or(30).max(38);
+    let width = rows.iter().map(|(k, v)| k.chars().count() + v.chars().count() + 6).max().unwrap_or(30).max(38);
     let mut out = vec![format!("\x1b[36m┌{}┐\x1b[0m", "─".repeat(width))];
     out.push(format!("\x1b[36m│\x1b[0m \x1b[1m{:<w$}\x1b[36m│\x1b[0m", "SSH session", w = width - 1));
     for (k, v) in rows {
