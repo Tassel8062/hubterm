@@ -53,6 +53,19 @@ pub struct Grants {
     persistent: Mutex<HashSet<PathBuf>>,
 }
 
+/// Strips Windows' `\\?\C:\...` verbatim local-drive prefix (never `\\?\UNC\...`) so persisted
+/// canonicalized folders survive a restart while still rejecting UNC/device paths.
+fn strip_verbatim_drive(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 impl Grants {
     pub fn load(path: Option<PathBuf>) -> Self {
         let persisted: Persisted = path
@@ -63,8 +76,9 @@ impl Grants {
         let dirs: HashSet<PathBuf> = persisted
             .dirs
             .iter()
+            .map(|d| strip_verbatim_drive(d))
             .filter(|d| !is_network_path(&d.to_string_lossy()))
-            .filter_map(|d| normalize(d))
+            .filter_map(|d| normalize(&d))
             .collect();
         Grants { path, files: Mutex::new(HashSet::new()), persistent: Mutex::new(dirs.clone()), dirs: Mutex::new(dirs) }
     }
