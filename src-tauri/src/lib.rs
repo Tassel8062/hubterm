@@ -824,7 +824,8 @@ async fn backup_restore_pick(app: AppHandle) -> Result<Option<RestorePreview>, S
         startup_commands: bundle.library.personal_counts().0,
         bitwarden_links: bundle.library.personal_counts().1,
     };
-    let mut restores = lock(&app.state::<AppState>().restores);
+    let state = app.state::<AppState>();
+    let mut restores = lock(&state.restores);
     restores.clear();
     restores.insert(token, bundle);
     Ok(Some(preview))
